@@ -134,3 +134,25 @@ fn tag_flood_seed_is_bounded() {
         Some("video")
     );
 }
+
+/// The packet readers' target over built movies, whole and cut short.
+#[test]
+fn packet_readers_agree_on_built_movies() {
+    let video = build::mp4_with_config(b"avcC", &[1, 0x64, 0, 0x1F, 0xFF, 0xE0], 64, 36);
+    for file in [video] {
+        targets::packets_mp4(&file);
+        for cut in [0, 7, 8, 16, file.len() / 2, file.len() - 1] {
+            targets::packets_mp4(&file[..cut]);
+        }
+        let rows = mediaprobe_fuzz::shim::pull_packets(&file).unwrap().unwrap();
+        assert!(!rows.is_empty());
+        for unit in [1, 64, 65536] {
+            assert_eq!(
+                mediaprobe_fuzz::shim::push_packets(&file, unit)
+                    .unwrap()
+                    .unwrap(),
+                rows
+            );
+        }
+    }
+}

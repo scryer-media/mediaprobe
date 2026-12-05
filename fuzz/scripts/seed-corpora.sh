@@ -26,8 +26,8 @@ target_for() {
   case "$1" in
     mkv|mka|mks|mk3d) echo "container_mkv ebml_elements" ;;
     webm) echo "container_webm ebml_elements" ;;
-    mp4|m4v|m4a|3gp|3g2|ismv|f4v) echo "container_mp4 mp4_boxes" ;;
-    mov|qt) echo "container_mov mp4_boxes" ;;
+    mp4|m4v|m4a|3gp|3g2|ismv|f4v) echo "container_mp4 mp4_boxes packets_mp4" ;;
+    mov|qt) echo "container_mov mp4_boxes packets_mp4" ;;
     avi|divx) echo "container_avi" ;;
     ts|tp|trp|m2t) echo "container_ts ts_packets" ;;
     m2ts|mts) echo "container_m2ts ts_packets" ;;
