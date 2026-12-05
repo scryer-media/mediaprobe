@@ -52,3 +52,105 @@ pub fn diagnose<R: Read + Seek>(source: R, extension: &str) -> Option<Value> {
 pub fn scanner_differential(data: &[u8]) -> Result<(), String> {
     mediaprobe::__fuzzing::scanner_differential(data)
 }
+
+/// Packets past this many are not walked: an index may list billions of
+/// packets of no bytes, which takes time, not memory.
+pub const PACKET_CAP: usize = 1 << 16;
+
+/// One packet as the packet readers report it, with its bytes.
+pub type PacketRow = (mediaprobe::Packet, Vec<u8>);
+
+/// The pull reader's packets of an MP4 and their bytes, up to
+/// [`PACKET_CAP`]; `Err` with the reason code where it stopped, and `None`
+/// for the rows when the index lists more than the cap.
+pub fn pull_packets(data: &[u8]) -> Result<Option<Vec<PacketRow>>, &'static str> {
+    use mediaprobe::{PacketOptions, packets};
+    let mut reader =
+        packets(std::io::Cursor::new(data), "mp4", &PacketOptions::new()).map_err(|e| e.code())?;
+    let listed: u64 = reader
+        .streams()
+        .iter()
+        .map(|s| s.packets.unwrap_or(0))
+        .sum();
+    if listed > PACKET_CAP as u64 {
+        return Ok(None);
+    }
+    let mut rows = Vec::new();
+    while let Some(packet) = reader.next() {
+        let packet = packet.map_err(|e| e.code())?;
+        let mut buf = Vec::new();
+        reader.read_data(&packet, &mut buf).map_err(|e| e.code())?;
+        rows.push((packet, buf));
+    }
+    Ok(Some(rows))
+}
+
+/// The push reader's packets of an MP4 served in `unit`-byte pieces front
+/// to back, the way a tap holding out-of-order bytes would feed it: a piece
+/// the reader does not take is held while it lies at or above the floor and
+/// fed again when wanted. `Err` with the reason code where it stopped;
+/// `None` when the index lists more than [`PACKET_CAP`] packets.
+pub fn push_packets(data: &[u8], unit: usize) -> Result<Option<Vec<PacketRow>>, &'static str> {
+    use mediaprobe::{PacketOptions, PacketPush, PushEvent};
+    let length = data.len() as u64;
+    let mut push = PacketPush::mp4(length, &PacketOptions::new());
+    let mut rows: Vec<PacketRow> = Vec::new();
+    let mut too_many = false;
+    let mut held: std::collections::BTreeMap<u64, usize> = std::collections::BTreeMap::new();
+    let mut sink = |e: PushEvent<'_>| match e {
+        PushEvent::Streams(s) => {
+            too_many = s.iter().map(|s| s.packets.unwrap_or(0)).sum::<u64>() > PACKET_CAP as u64;
+        }
+        PushEvent::Packet(p) => {
+            if !too_many {
+                rows.push((p.clone(), Vec::new()));
+            }
+        }
+        PushEvent::Payload(b) => {
+            if let Some(last) = rows.last_mut().filter(|_| !too_many) {
+                last.1.extend_from_slice(b);
+            }
+        }
+        PushEvent::PacketEnd => {}
+        _ => {}
+    };
+    let mut at = 0;
+    while at < data.len() {
+        let end = (at + unit.max(1)).min(data.len());
+        if push.streams().is_some_and(|s| {
+            s.iter().map(|s| s.packets.unwrap_or(0)).sum::<u64>() > PACKET_CAP as u64
+        }) {
+            return Ok(None);
+        }
+        push.feed(at as u64, &data[at..end], &mut sink)
+            .map_err(|e| e.code())?;
+        held.insert(at as u64, end - at);
+        loop {
+            let floor = push.floor();
+            while held
+                .first_key_value()
+                .is_some_and(|(&a, &l)| a + l as u64 <= floor)
+            {
+                held.pop_first();
+            }
+            let Some(want) = push.wanted() else { break };
+            let Some((&a, &l)) = held.range(..=want.start).next_back() else {
+                break;
+            };
+            if want.start >= a + l as u64 && !(want.is_empty() && want.start == a + l as u64) {
+                break;
+            }
+            push.feed(a, &data[a as usize..a as usize + l], &mut sink)
+                .map_err(|e| e.code())?;
+            if push.wanted() == Some(want) {
+                break;
+            }
+        }
+        at = end;
+    }
+    push.finish(&mut sink).map_err(|e| e.code())?;
+    if too_many {
+        return Ok(None);
+    }
+    Ok(Some(rows))
+}

@@ -255,3 +255,10 @@ path = "fuzz_targets/model_serde.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "packets_mp4"
+path = "fuzz_targets/packets_mp4.rs"
+test = false
+doc = false
+bench = false

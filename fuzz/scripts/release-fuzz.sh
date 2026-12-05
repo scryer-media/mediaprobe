@@ -41,7 +41,7 @@ mkdir -p "$out/summary" "$out/logs"
 dictionary_for() {
   case "$1" in
     container_mkv|container_webm|ebml_elements|mkv_tags) echo ebml.dict ;;
-    container_mp4|container_mov|mp4_boxes|dolby_vision) echo mp4.dict ;;
+    container_mp4|container_mov|mp4_boxes|dolby_vision|packets_mp4) echo mp4.dict ;;
     container_ts|container_m2ts|ts_packets|container_mpeg_ps|container_vob) echo ts.dict ;;
     elementary_*|bitstream|hdr_sei|codec_config) echo codec.dict ;;
     *) echo "" ;;

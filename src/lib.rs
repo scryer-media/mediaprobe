@@ -121,6 +121,8 @@ pub mod diagnostics;
 #[cfg(feature = "probe")]
 mod disc;
 #[cfg(feature = "probe")]
+mod packets;
+#[cfg(feature = "probe")]
 mod raw;
 #[cfg(feature = "probe")]
 mod scan;
@@ -130,6 +132,11 @@ mod source;
 mod tags;
 
 pub use model::*;
+#[cfg(feature = "probe")]
+pub use packets::{
+    Packet, PacketData, PacketEdit, PacketError, PacketIndex, PacketOptions, PacketPush,
+    PacketStream, Packets, PushEvent, packet_errors, packets,
+};
 
 #[cfg(all(test, feature = "probe"))]
 pub(crate) use build::test_facts;

@@ -222,3 +222,16 @@ pub fn model_serde(data: &[u8]) {
         serde_json::from_slice(&json).expect("serialized details load again");
     assert_eq!(details, again, "details changed in a JSON round trip");
 }
+
+/// The MP4 packet readers on raw bytes: the pull reader over a seekable
+/// source and the push reader fed in pieces whose size the input picks.
+/// Neither panics; a push reader that finishes hands on every packet the
+/// pull reader reads, with the same bytes, for a movie both read.
+pub fn packets_mp4(data: &[u8]) {
+    let unit = 1 + data.len() % 97 * 61;
+    let pulled = shim::pull_packets(data);
+    let pushed = shim::push_packets(data, unit);
+    if let (Ok(Some(pulled)), Ok(Some(pushed))) = (&pulled, &pushed) {
+        assert_eq!(pulled, pushed, "push and pull readers disagree");
+    }
+}

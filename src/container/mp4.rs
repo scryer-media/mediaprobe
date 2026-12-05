@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet, hash_map::Entry};
 mod boxes;
 mod chapters;
 mod moov;
+pub(crate) mod packets;
 mod samples;
 mod tables;
 mod timing;
