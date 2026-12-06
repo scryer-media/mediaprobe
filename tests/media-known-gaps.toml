@@ -17,7 +17,6 @@
 "audio/mp2_2ch.avi" = ["audio_codecs"]
 "audio/mp2_2ch.mp4" = ["audio_codecs"]
 "audio/mp3_2ch.mp4" = ["audio_codecs"]
-"audio/opus_2ch.ts" = ["audio.0.channels", "audio.0.metadata.sample_rate"]
 "audio/pcm_alaw_1ch.mov" = ["audio.0.channels", "audio.0.metadata.sample_rate", "audio_codecs"]
 "audio/pcm_f32be_2ch.mov" = ["error"]
 "audio/pcm_f64be_1ch.mov" = ["error"]

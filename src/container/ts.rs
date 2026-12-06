@@ -46,6 +46,8 @@ const TELETEXT_DESCRIPTOR: u8 = 0x56;
 const SUBTITLING_DESCRIPTOR: u8 = 0x59;
 const DVB_EXTENSION_DESCRIPTOR: u8 = 0x7F;
 const SUPPLEMENTARY_AUDIO_DESCRIPTOR: u8 = 0x06;
+/// DVB extension descriptor tag of the Opus audio descriptor.
+const OPUS_AUDIO_DESCRIPTOR: u8 = 0x80;
 const REGISTRATION_DESCRIPTOR: u8 = 0x05;
 /// SCTE 35 cue identifier descriptor: the stream carries splice commands.
 const CUE_IDENTIFIER_DESCRIPTOR: u8 = 0x8A;
@@ -495,12 +497,17 @@ fn build_track(es: &EsEntry, class: &StreamClass) -> RawTrack {
     };
     let hdmv = es.program_registration == Some(*b"HDMV")
         || registration(&es.descriptors) == Some(*b"HDMV");
+    let opus_channels = (codec_name == Codec::Opus)
+        .then(|| opus_descriptor_channels(&es.descriptors))
+        .flatten();
 
     RawTrack {
         metadata: crate::StreamMetadata {
             id: Some(es.pid.to_string()),
             program_id: Some(u32::from(es.program_id)),
             language_provenance: crate::Provenance::Container,
+            // Opus always decodes at 48 kHz.
+            sample_rate: opus_channels.map(|_| 48_000),
             ..Default::default()
         },
         kind,
@@ -510,7 +517,7 @@ fn build_track(es: &EsEntry, class: &StreamClass) -> RawTrack {
         codec_private: None,
         width: None,
         height: None,
-        channels: None,
+        channels: opus_channels,
         bit_rate_bps: None,
         language: extract_language(kind, &es.descriptors),
         frame_rate_fps: None,
@@ -519,6 +526,23 @@ fn build_track(es: &EsEntry, class: &StreamClass) -> RawTrack {
         has_hdr10plus: false,
         name: None,
     }
+}
+
+/// The channel count an Opus stream's `opus_audio_descriptor` (DVB extension
+/// descriptor tag 0x80) states. A channel_config_code of 1 to 8 is that many
+/// channels in the default layout and 0 is dual mono; the extended (0x80)
+/// and discrete (0x81-0x88) codes are left unread, as ffmpeg leaves them.
+fn opus_descriptor_channels(descriptors: &[u8]) -> Option<i32> {
+    descriptor_payloads(descriptors)
+        .find_map(|(tag, payload)| match (tag, payload) {
+            (DVB_EXTENSION_DESCRIPTOR, [OPUS_AUDIO_DESCRIPTOR, code, ..]) => Some(*code),
+            _ => None,
+        })
+        .and_then(|code| match code {
+            0 => Some(2),
+            1..=8 => Some(i32::from(code)),
+            _ => None,
+        })
 }
 
 /// The audio profile a stream type implies. Both are Blu-ray (`HDMV`)
@@ -1170,9 +1194,11 @@ impl TsStreamProbeState {
             Some(Codec::AacLatm) | Some(Codec::Eac3) => {
                 track.channels.is_some() && track.audio_profile.is_some()
             }
-            Some(Codec::Mp2) | Some(Codec::Ac3) | Some(Codec::PcmBluray) | Some(Codec::S302m) => {
-                track.channels.is_some()
-            }
+            Some(Codec::Mp2)
+            | Some(Codec::Ac3)
+            | Some(Codec::PcmBluray)
+            | Some(Codec::S302m)
+            | Some(Codec::Opus) => track.channels.is_some(),
             Some(Codec::TrueHd) => track.audio_profile.is_some(),
             Some(Codec::Dts) => {
                 track.channels.is_some()
@@ -1204,9 +1230,11 @@ impl TsStreamProbeState {
             Some(Codec::AacLatm) | Some(Codec::Eac3) => {
                 track.channels.is_none() || track.audio_profile.is_none()
             }
-            Some(Codec::Mp2) | Some(Codec::Ac3) | Some(Codec::PcmBluray) | Some(Codec::S302m) => {
-                track.channels.is_none()
-            }
+            Some(Codec::Mp2)
+            | Some(Codec::Ac3)
+            | Some(Codec::PcmBluray)
+            | Some(Codec::S302m)
+            | Some(Codec::Opus) => track.channels.is_none(),
             Some(Codec::TrueHd) => track.audio_profile.is_none(),
             Some(Codec::Dts) => !self.probe_complete(track),
             Some(Codec::Unknown) if self.kind == TrackKind::Audio => {

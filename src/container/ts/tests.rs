@@ -813,3 +813,17 @@ fn short_streams_scan_for_timestamps_with_buffers_sized_to_the_file() {
             .all(|(_, asked, read)| asked > read)
     );
 }
+
+#[test]
+fn opus_descriptor_states_the_channel_count() {
+    // Registration descriptor, then the Opus audio descriptor.
+    let descriptors = |code: u8| [&b"\x05\x04Opus"[..], &[0x7F, 2, 0x80, code][..]].concat();
+    assert_eq!(opus_descriptor_channels(&descriptors(2)), Some(2));
+    assert_eq!(opus_descriptor_channels(&descriptors(6)), Some(6));
+    assert_eq!(opus_descriptor_channels(&descriptors(0)), Some(2));
+    assert_eq!(opus_descriptor_channels(&descriptors(0x80)), None);
+    assert_eq!(opus_descriptor_channels(&descriptors(0x82)), None);
+    // A supplementary audio descriptor is a different extension.
+    assert_eq!(opus_descriptor_channels(&[0x7F, 2, 0x06, 2]), None);
+    assert_eq!(opus_descriptor_channels(&[0x7F, 1, 0x80]), None);
+}

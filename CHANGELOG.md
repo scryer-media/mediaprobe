@@ -44,6 +44,9 @@ is a released version.
   ProjectionPoseRoll, in the same sense and range as the MP4 track matrix.
   The `rotation_degrees` documentation now states that sense:
   counter-clockwise, in [-180, 180).
+- MPEG-TS Opus streams report their channel count from the Opus audio
+  descriptor (DVB extension descriptor `0x80`, channel_config_code 0 to 8),
+  and a sample rate of 48 kHz.
 - `ANALYSIS_REVISION` is 4, so stored analyses from earlier versions are
   refreshed.
 
