@@ -479,8 +479,9 @@ fn unreported_stream(es: &EsEntry, index: usize) -> crate::ProbeWarning {
 /// probe can tell from data.
 fn payload_identified(track: &RawTrack) -> bool {
     match track.codec_name {
-        // A DTS-labeled stream type is kept only when a DTS frame was found.
-        Some(Codec::Dts) => track.channels.is_some(),
+        // A stream type labeled DTS, E-AC-3 or TrueHD is kept only when a
+        // frame of that codec was found.
+        Some(Codec::Dts | Codec::Eac3 | Codec::TrueHd) => track.channels.is_some(),
         Some(Codec::Unknown) | None => false,
         Some(_) => true,
     }
@@ -520,11 +521,11 @@ fn build_track(es: &EsEntry, class: &StreamClass) -> RawTrack {
     }
 }
 
-/// The audio profile a stream type implies. 0x86 means DTS-HD Master Audio
-/// only on a Blu-ray (`HDMV`) program; elsewhere it is SCTE 35 splice data.
+/// The audio profile a stream type implies. Both are Blu-ray (`HDMV`)
+/// assignments; elsewhere 0x85 and 0x86 mean other things.
 fn stream_type_audio_profile(stream_type: u8, hdmv: bool) -> Option<&'static str> {
     match stream_type {
-        0x85 => Some("DTS-HD HRA"),
+        0x85 if hdmv => Some("DTS-HD HRA"),
         0x86 if hdmv => Some("DTS-HD MA"),
         _ => None,
     }
@@ -600,6 +601,21 @@ fn classify_entry(es: &EsEntry) -> StreamClass {
         0x80 if program_or_stream(b"HDMV") => {
             StreamClass::Media(TrackKind::Audio, Codec::PcmBluray)
         }
+        // Blu-ray assignments in the user-private range. Elsewhere these
+        // types mean other things (0x82 is SCTE 27 subtitles on cable), so
+        // the codec is believed only on a Blu-ray program or from a frame.
+        0x82 | 0x83 | 0x84 | 0x85 | 0xA1 | 0xA2 => {
+            let codec = match es.stream_type {
+                0x83 => Codec::TrueHd,
+                0x84 | 0xA1 => Codec::Eac3,
+                _ => Codec::Dts,
+            };
+            if program_or_stream(b"HDMV") {
+                StreamClass::Media(TrackKind::Audio, codec)
+            } else {
+                StreamClass::IdentifiedByPayload(codec)
+            }
+        }
         0x06 => match classify_private_pes(&es.descriptors) {
             Some((kind, codec)) => StreamClass::Media(kind, codec),
             None => match stream_registration.and_then(registered_codec) {
@@ -635,9 +651,7 @@ fn classify_stream_type(stream_type: u8) -> Option<(TrackKind, Codec)> {
         0x0F => (TrackKind::Audio, Codec::Aac),
         0x11 => (TrackKind::Audio, Codec::AacLatm),
         0x81 => (TrackKind::Audio, Codec::Ac3),
-        0x82 | 0x85 | 0xA2 => (TrackKind::Audio, Codec::Dts),
-        0x83 => (TrackKind::Audio, Codec::TrueHd),
-        0x84 | 0x87 | 0xA1 | 0xC2 => (TrackKind::Audio, Codec::Eac3),
+        0x87 | 0xC2 => (TrackKind::Audio, Codec::Eac3),
         0x90 => (TrackKind::Subtitle, Codec::HdmvPgsSubtitle),
         0x92 => (TrackKind::Subtitle, Codec::HdmvTextSubtitle),
         0xC1 => (TrackKind::Audio, Codec::Ac3),

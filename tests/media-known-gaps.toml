@@ -28,7 +28,6 @@
 "audio/pcm_s32be_2ch.mov" = ["error"]
 "audio/pcm_s8_1ch.mov" = ["audio.0.channels", "audio.0.metadata.sample_rate", "audio_codecs"]
 "audio/truehd_6ch.mp4" = ["audio.0.channels", "audio.0.metadata.sample_rate", "audio_codecs"]
-"audio/truehd_6ch.ts" = ["audio.0.channels", "audio.0.metadata.sample_rate"]
 "audio/tta_2ch.mkv" = ["audio_codecs"]
 "audio/wavpack_2ch.mkv" = ["audio_codecs"]
 "captions/mpeg2_a53.m2v" = ["valid_video"]

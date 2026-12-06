@@ -457,7 +457,7 @@ fn es_entry(
 
 #[test]
 fn program_map_entries_are_classified_by_type_registration_and_descriptors() {
-    let cases: [(EsEntry, StreamClass); 13] = [
+    let mut cases: Vec<(EsEntry, StreamClass)> = vec![
         (
             es_entry(0x1b, &[], None),
             StreamClass::Media(TrackKind::Video, Codec::H264),
@@ -501,7 +501,39 @@ fn program_map_entries_are_classified_by_type_registration_and_descriptors() {
         ),
         // ID3 timed metadata.
         (es_entry(0x15, &[], None), StreamClass::Data),
+        // ATSC AC-3 and E-AC-3 need no Blu-ray program.
+        (
+            es_entry(0x81, &[], None),
+            StreamClass::Media(TrackKind::Audio, Codec::Ac3),
+        ),
+        (
+            es_entry(0x87, &[], None),
+            StreamClass::Media(TrackKind::Audio, Codec::Eac3),
+        ),
     ];
+    // Blu-ray assignments: the codec on an HDMV program (by program or
+    // stream registration), a frame of it to be found elsewhere.
+    for (stream_type, codec) in [
+        (0x82, Codec::Dts),
+        (0x83, Codec::TrueHd),
+        (0x84, Codec::Eac3),
+        (0x85, Codec::Dts),
+        (0xa1, Codec::Eac3),
+        (0xa2, Codec::Dts),
+    ] {
+        cases.push((
+            es_entry(stream_type, &[], Some(b"HDMV")),
+            StreamClass::Media(TrackKind::Audio, codec.clone()),
+        ));
+        cases.push((
+            es_entry(stream_type, &[0x05, 4, b'H', b'D', b'M', b'V'], None),
+            StreamClass::Media(TrackKind::Audio, codec.clone()),
+        ));
+        cases.push((
+            es_entry(stream_type, &[], None),
+            StreamClass::IdentifiedByPayload(codec),
+        ));
+    }
     for (entry, expected) in cases {
         assert_eq!(
             classify_entry(&entry),
@@ -513,6 +545,8 @@ fn program_map_entries_are_classified_by_type_registration_and_descriptors() {
     }
     assert_eq!(stream_type_audio_profile(0x86, true), Some("DTS-HD MA"));
     assert_eq!(stream_type_audio_profile(0x86, false), None);
+    assert_eq!(stream_type_audio_profile(0x85, true), Some("DTS-HD HRA"));
+    assert_eq!(stream_type_audio_profile(0x85, false), None);
 }
 
 #[test]

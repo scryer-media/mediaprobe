@@ -6,9 +6,12 @@ is a released version.
 ## 0.2.0 - 2026-12-05
 
 - MPEG-TS: SCTE 35 splice data, ID3 and other data streams are no longer
-  reported as audio or video. A `0x86` stream is DTS-HD Master Audio only on
-  a Blu-ray (`HDMV`) program, and a private or unregistered stream that the
-  payload probe cannot identify is left out. Registration descriptors
+  reported as audio or video. The Blu-ray stream types `0x82`-`0x86`, `0xA1`
+  and `0xA2` (DTS, TrueHD, E-AC-3) name their codec only on a Blu-ray
+  (`HDMV`) program; elsewhere such a stream is kept only when the payload
+  probe finds a frame of that codec, and a private or unregistered stream
+  that the probe cannot identify is left out. TrueHD streams report their
+  channels and sample rate from the major sync. Registration descriptors
   (`HEVC`, `VC-1`, `AC-3`, `EAC3`, `DTS1`-`DTS3`, `Opus`, `BSSD`) identify
   stream types that do not name a codec. Blu-ray LPCM and SMPTE 302M
   (`Codec::S302m`, new) streams report their channels, sample rate and

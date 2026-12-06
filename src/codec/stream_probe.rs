@@ -199,10 +199,51 @@ pub(crate) fn probe_eac3_track(data: &[u8], track: &mut RawTrack) {
 }
 
 pub(crate) fn probe_truehd_track(data: &[u8], track: &mut RawTrack) {
+    if track.channels.is_none()
+        && let Some((sample_rate, channels)) = find_truehd_major_sync(data)
+    {
+        track.channels = Some(channels);
+        if sample_rate.is_some() {
+            track.metadata.sample_rate = sample_rate;
+        }
+    }
     merge_audio_profile(
         &mut track.audio_profile,
         detect_audio_profile_from_payload(track.codec_name.as_ref(), data),
     );
+}
+
+/// The sample rate and channel count of the first TrueHD major sync in the
+/// first 64 KiB. The channel count is that of the fullest presentation the
+/// header describes: the 13-bit 8-channel assignment when set, else the 5-bit
+/// 6-channel one.
+fn find_truehd_major_sync(data: &[u8]) -> Option<(Option<u32>, i32)> {
+    const SYNC: u32 = 0xF872_6FBA;
+    // Channels each assignment bit adds: L/R, C, LFE, Ls/Rs, Lvh/Rvh, Lc/Rc,
+    // Lrs/Rrs, Cs, Ts, Lsd/Rsd, Lw/Rw, Cvh, LFE2.
+    const CHANNELS: [i32; 13] = [2, 1, 1, 2, 2, 2, 2, 1, 1, 2, 2, 1, 1];
+    let count = |assignment: u32| {
+        CHANNELS
+            .iter()
+            .enumerate()
+            .filter(|(bit, _)| assignment & (1 << bit) != 0)
+            .map(|(_, channels)| channels)
+            .sum::<i32>()
+    };
+    let data = &data[..data.len().min(64 * 1024)];
+    let offset = scan::find_syncword(data, SYNC, 0)?;
+    let header = data.get(offset + 4..offset + 8)?;
+    let bits = u32::from_be_bytes(header.try_into().ok()?);
+    let rate = bits >> 28;
+    let sample_rate =
+        (rate != 0xF).then(|| (if rate & 8 != 0 { 44_100 } else { 48_000 }) << (rate & 7));
+    // After the rate (4 bits), 4 reserved bits and two 2-bit modifiers come
+    // the 5-bit 6-channel assignment, a 2-bit modifier and the 13-bit
+    // 8-channel assignment.
+    let six = (bits >> 15) & 0x1F;
+    let eight = bits & 0x1FFF;
+    let channels = if eight != 0 { count(eight) } else { count(six) };
+    (channels > 0).then_some((sample_rate, channels))
 }
 
 pub(crate) fn probe_dts_track(data: &[u8], track: &mut RawTrack) {
@@ -263,6 +304,37 @@ fn find_annexb_nal(data: &[u8], predicate: impl Fn(&[u8]) -> bool) -> Option<&[u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truehd_major_sync_gives_sample_rate_and_the_fullest_channel_count() {
+        let frame = |rate: u32, six: u32, eight: u32| {
+            let mut data = vec![0x11; 9];
+            data.extend_from_slice(&[0xF8, 0x72, 0x6F, 0xBA]);
+            data.extend_from_slice(&((rate << 28) | (six << 15) | eight).to_be_bytes());
+            data
+        };
+        // 5.1 at 48 kHz in the 8-channel assignment.
+        assert_eq!(
+            find_truehd_major_sync(&frame(0, 0b01011, 0x000F)),
+            Some((Some(48_000), 6))
+        );
+        // 7.1 at 96 kHz wins over the 6-channel presentation.
+        assert_eq!(
+            find_truehd_major_sync(&frame(1, 0b01011, 0x004F)),
+            Some((Some(96_000), 8))
+        );
+        // Only the 6-channel assignment set, at 44.1 kHz.
+        assert_eq!(
+            find_truehd_major_sync(&frame(8, 0b01011, 0)),
+            Some((Some(44_100), 5))
+        );
+        assert_eq!(
+            find_truehd_major_sync(&frame(0xF, 0, 0x000F)),
+            Some((None, 6))
+        );
+        assert_eq!(find_truehd_major_sync(&frame(0, 0, 0)), None);
+        assert_eq!(find_truehd_major_sync(&[0x11; 64]), None);
+    }
 
     #[test]
     fn dts_core_metadata_preserves_extension_declarations() {
