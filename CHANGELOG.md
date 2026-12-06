@@ -3,6 +3,17 @@
 All notable changes to this project are documented in this file. Each heading
 is a released version.
 
+## 0.2.1 - 2026-12-06
+
+- A file shorter than its container declares raises a `container_truncated`
+  warning. `ProbeWarning::declared_extent` (`DeclaredExtent`) names the
+  structure (`ExtentStructure`), its declared end and the file length.
+  Matroska checks a known-size Segment and its SeekHead targets; MP4 checks
+  top-level boxes after `moov` and the self-contained sample tables; AVI
+  checks the RIFF size, `movi` and `idx1`. The probe's status is unchanged,
+  and an MP4 or AVI file cut short after its headers is now probed instead
+  of failing as malformed.
+
 ## 0.2.0 - 2026-12-05
 
 - MPEG-TS: SCTE 35 splice data, ID3 and other data streams are no longer
@@ -47,14 +58,6 @@ is a released version.
 - MPEG-TS Opus streams report their channel count from the Opus audio
   descriptor (DVB extension descriptor `0x80`, channel_config_code 0 to 8),
   and a sample rate of 48 kHz.
-- A file shorter than its container declares raises a `container_truncated`
-  warning. `ProbeWarning::declared_extent` (`DeclaredExtent`) names the
-  structure (`ExtentStructure`), its declared end and the file length.
-  Matroska checks a known-size Segment and its SeekHead targets; MP4 checks
-  top-level boxes after `moov` and the self-contained sample tables; AVI
-  checks the RIFF size, `movi` and `idx1`. The probe's status is unchanged,
-  and an MP4 or AVI file cut short after its headers is now probed instead
-  of failing as malformed.
 - `ANALYSIS_REVISION` is 4, so stored analyses from earlier versions are
   refreshed.
 
