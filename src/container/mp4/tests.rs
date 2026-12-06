@@ -1301,6 +1301,40 @@ fn a_timecode_track_is_named_in_a_warning_and_kept_out_of_the_streams() {
 }
 
 #[test]
+fn closed_caption_tracks_name_their_codec() {
+    for (fourcc, codec) in [(b"c608", Codec::Eia608), (b"c708", Codec::Eia708)] {
+        let mut tkhd = vec![0_u8; 84];
+        tkhd[3] = MOV_TKHD_FLAG_ENABLED as u8;
+        tkhd[12..16].copy_from_slice(&2_u32.to_be_bytes());
+        let mut stsd = full_box(b"stsd", 0, &[1]);
+        stsd.extend_from_slice(&make_box(fourcc, &[0, 0, 0, 0, 0, 0, 0, 1]));
+        let size = stsd.len() as u32;
+        let stbl = make_box(b"stbl", &with_declared_size(stsd, size));
+        let mdia = make_box(
+            b"mdia",
+            &[
+                make_hdlr_box(0, b"clcp", [0; 3], b"\0"),
+                make_box(b"minf", &stbl),
+            ]
+            .concat(),
+        );
+        let trak = make_box(b"trak", &[make_box(b"tkhd", &tkhd), mdia].concat());
+        let mut mvhd = [0; 24];
+        mvhd[2] = 1000;
+        let file = [
+            make_box(b"ftyp", b"qt  \0\0\0\0qt  "),
+            make_box(b"moov", &[full_box(b"mvhd", 0, &mvhd), trak].concat()),
+        ]
+        .concat();
+        let raw = parse_mp4_source(&mut Cursor::new(file), "mov", ProbeDepth::Full).unwrap();
+
+        assert_eq!(raw.tracks.len(), 1, "{fourcc:?}");
+        assert_eq!(raw.tracks[0].kind, TrackKind::Subtitle);
+        assert_eq!(raw.tracks[0].codec_name, Some(codec));
+    }
+}
+
+#[test]
 fn a_movie_past_the_track_limit_keeps_the_first_tracks_and_says_so() {
     let small = parse_mp4_source(
         &mut Cursor::new(mov_with_video_tracks(3, |index| index + 1)),

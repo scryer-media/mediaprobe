@@ -38,6 +38,8 @@ is a released version.
   `moov/meta/ilst`) are reported as `attachments`, at most 64, each with
   its size, media type (JPEG, PNG or BMP) and position in the file.
   `Attachment` gains `data_offset`, which Matroska attachments also fill.
+- QuickTime closed caption tracks (`c608`, `c708`) report their codec:
+  `Codec::Eia608` (`eia_608`) and `Codec::Eia708` (`eia_708`), both new.
 - `ANALYSIS_REVISION` is 4, so stored analyses from earlier versions are
   refreshed.
 

@@ -239,6 +239,10 @@ codecs! {
     Ttml => "ttml", SUBTITLE;
     /// Plain text subtitles without further markup.
     Text => "text", SUBTITLE;
+    /// CEA-608 closed captions carried as their own track (QuickTime `c608`).
+    Eia608 => "eia_608", SUBTITLE;
+    /// CEA-708 closed captions carried as their own track (QuickTime `c708`).
+    Eia708 => "eia_708", SUBTITLE;
     /// DVD bitmap subtitles (VobSub).
     DvdSubtitle => "dvd_subtitle", SUBTITLE;
     /// Blu-ray presentation graphics (PGS).

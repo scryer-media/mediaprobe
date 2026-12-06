@@ -97,6 +97,8 @@ pub(crate) fn normalize_codec_name(codec_id: &str) -> Option<Codec> {
         "text" | "tx3g" => Codec::MovText,
         "wvtt" => Codec::WebVtt,
         "stpp" => Codec::Ttml,
+        "c608" => Codec::Eia608,
+        "c708" => Codec::Eia708,
 
         // MKV AAC variants and PCM wildcard
         other => {

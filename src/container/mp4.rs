@@ -1077,7 +1077,10 @@ fn is_audio_sample_entry(sample_entry: &str) -> bool {
 }
 
 fn is_subtitle_sample_entry(sample_entry: &str) -> bool {
-    matches!(sample_entry, "text" | "tx3g" | "wvtt" | "stpp" | "c608")
+    matches!(
+        sample_entry,
+        "text" | "tx3g" | "wvtt" | "stpp" | "c608" | "c708"
+    )
 }
 
 fn parse_mp4_metadata(data: &[u8]) -> ParsedMp4Metadata {
