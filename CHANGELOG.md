@@ -40,6 +40,10 @@ is a released version.
   `Attachment` gains `data_offset`, which Matroska attachments also fill.
 - QuickTime closed caption tracks (`c608`, `c708`) report their codec:
   `Codec::Eia608` (`eia_608`) and `Codec::Eia708` (`eia_708`), both new.
+- Matroska video reports `rotation_degrees` from a rectangular Projection's
+  ProjectionPoseRoll, in the same sense and range as the MP4 track matrix.
+  The `rotation_degrees` documentation now states that sense:
+  counter-clockwise, in [-180, 180).
 - `ANALYSIS_REVISION` is 4, so stored analyses from earlier versions are
   refreshed.
 

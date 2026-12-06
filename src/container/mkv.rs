@@ -915,6 +915,18 @@ fn mkv_stream_metadata(payload: &[u8], track_number: u64) -> crate::StreamMetada
                     }
                     0x54b0 => display_width = parse_ebml_uint(data),
                     0x54ba => display_height = parse_ebml_uint(data),
+                    0x7670 => {
+                        let mut projection_type = Some(0);
+                        let mut pose = [Some(0.0); 3];
+                        children(data, |id, data| match id {
+                            0x7671 => projection_type = parse_ebml_uint(data),
+                            0x7673 => pose[0] = parse_ebml_float(data),
+                            0x7674 => pose[1] = parse_ebml_float(data),
+                            0x7675 => pose[2] = parse_ebml_float(data),
+                            _ => {}
+                        });
+                        metadata.rotation_degrees = projection_rotation(projection_type, pose);
+                    }
                     EBML_ID_COLOUR => {
                         metadata.color.provenance = Provenance::Container;
                         let mut light = ContentLight::default();
@@ -1040,6 +1052,24 @@ fn parse_mkv_video_payload(payload: &[u8]) -> (Option<i32>, Option<i32>, Option<
     }
 
     (width, height, color_transfer)
+}
+
+/// The display rotation a Matroska Projection element states. A rectangular
+/// projection's ProjectionPoseRoll is the rotation (ffmpeg writes a display
+/// matrix this way); it turns counter-clockwise, the same sense as the MP4
+/// track matrix value, and is folded into [-180, 180) the way that value is.
+/// A yaw or pitch is a flip or a spherical pose, which has no single
+/// rotation, and a zero roll declares none.
+fn projection_rotation(projection_type: Option<u64>, pose: [Option<f64>; 3]) -> Option<f64> {
+    let [Some(yaw), Some(pitch), Some(roll)] = pose else {
+        return None;
+    };
+    if projection_type != Some(0) || yaw != 0.0 || pitch != 0.0 || roll == 0.0 || !roll.is_finite()
+    {
+        return None;
+    }
+    let roll = roll.rem_euclid(360.0);
+    Some(if roll >= 180.0 { roll - 360.0 } else { roll })
 }
 
 /// The sampling a Matroska Colour element's ChromaSubsamplingHorz and

@@ -1489,3 +1489,29 @@ fn non_media_track_entries_are_named_in_warnings_with_their_position() {
         ]
     );
 }
+
+#[test]
+fn projection_roll_is_the_display_rotation() {
+    let rectangular = |roll: f64| projection_rotation(Some(0), [Some(0.0), Some(0.0), Some(roll)]);
+    // ffmpeg writes a clockwise quarter turn as a roll of -90, the value the
+    // MP4 track matrix gives for the same turn.
+    assert_eq!(rectangular(-90.0), Some(-90.0));
+    assert_eq!(rectangular(270.0), Some(-90.0));
+    assert_eq!(rectangular(90.0), Some(90.0));
+    assert_eq!(rectangular(180.0), Some(-180.0));
+    assert_eq!(rectangular(0.0), None);
+    assert_eq!(rectangular(f64::NAN), None);
+    // A flip, a pitched pose or a spherical projection is not a rotation.
+    assert_eq!(
+        projection_rotation(Some(0), [Some(180.0), Some(0.0), Some(90.0)]),
+        None
+    );
+    assert_eq!(
+        projection_rotation(Some(0), [Some(0.0), Some(10.0), Some(90.0)]),
+        None
+    );
+    assert_eq!(
+        projection_rotation(Some(1), [Some(0.0), Some(0.0), Some(90.0)]),
+        None
+    );
+}

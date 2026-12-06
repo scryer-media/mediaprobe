@@ -457,7 +457,9 @@ pub struct StreamMetadata {
     pub sample_aspect_ratio: Option<Rational>,
     /// Display aspect ratio; `None` when unknown.
     pub display_aspect_ratio: Option<Rational>,
-    /// Clockwise display rotation in degrees; `None` when none is declared.
+    /// Display rotation in degrees, counter-clockwise and in [-180, 180), as
+    /// a display matrix states it: a picture to be turned a quarter clockwise
+    /// for display reads -90. `None` when none is declared.
     pub rotation_degrees: Option<f64>,
     /// Frame rate the container or bitstream declares; `None` when none.
     pub declared_frame_rate: Option<Rational>,

@@ -101,7 +101,6 @@
 "geometry/mpeg2_bff.mpg" = ["video.metadata.field_order"]
 "geometry/mpeg2_tff.mkv" = ["video.metadata.field_order"]
 "geometry/prores_tff.mov" = ["valid_video", "video.metadata.field_order", "video_codec"]
-"geometry/rotate_90.mkv" = ["video.metadata.rotation_degrees"]
 "geometry/stereo_frame_packing_sei.mkv" = ["video.metadata.is_3d"]
 "geometry/vfr.mkv" = ["video.metadata.variable_frame_rate"]
 "geometry/vfr.webm" = ["video.metadata.variable_frame_rate"]
