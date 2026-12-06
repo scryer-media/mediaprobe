@@ -558,7 +558,10 @@ fn attachments<R: crate::source::MediaSource>(
                 let field_end = bounded_end(field, child_end)?;
                 let size = field_end - field.data_offset;
                 match field.id {
-                    0x465c => attachment.size_bytes = size,
+                    0x465c => {
+                        attachment.size_bytes = size;
+                        attachment.data_offset = Some(field.data_offset);
+                    }
                     0x46ae | 0x466e | 0x4660 => {
                         if size > 64 * 1024 || size > *bytes_left {
                             *bytes_left = 0;

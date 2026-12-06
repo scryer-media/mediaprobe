@@ -309,6 +309,7 @@ fn stream(pid: u16, data: &[u8]) -> Result<StreamDetail> {
         ..Default::default()
     };
     stream.metadata.id = Some(pid.to_string());
+    stream.metadata.id_source = Some(crate::StreamIdSource::Container);
     match kind {
         StreamKind::Video => {
             let format_rate = fields.byte()?;
@@ -349,6 +350,7 @@ fn stream(pid: u16, data: &[u8]) -> Result<StreamDetail> {
                 }
                 if fields.byte()? & 0x80 != 0 {
                     stream.metadata.hdr.hdr10plus = Some(true);
+                    stream.metadata.hdr.hdr10plus_examined = true;
                 }
             }
         }

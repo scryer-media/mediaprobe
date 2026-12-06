@@ -3,6 +3,53 @@
 All notable changes to this project are documented in this file. Each heading
 is a released version.
 
+## 0.2.0 - 2026-12-05
+
+- MPEG-TS: SCTE 35 splice data, ID3 and other data streams are no longer
+  reported as audio or video. The Blu-ray stream types `0x82`-`0x86`, `0xA1`
+  and `0xA2` (DTS, TrueHD, E-AC-3) name their codec only on a Blu-ray
+  (`HDMV`) program; elsewhere such a stream is kept only when the payload
+  probe finds a frame of that codec, and a private or unregistered stream
+  that the probe cannot identify is left out. TrueHD streams report their
+  channels and sample rate from the major sync. Registration descriptors
+  (`HEVC`, `VC-1`, `AC-3`, `EAC3`, `DTS1`-`DTS3`, `Opus`, `BSSD`) identify
+  stream types that do not name a codec. Blu-ray LPCM and SMPTE 302M
+  (`Codec::S302m`, new) streams report their channels, sample rate and
+  sample size from the PES header.
+- Tracks left out of `streams` are listed as `stream_not_reported` warnings,
+  and MP4 chapter text tracks as `chapter_text_stream_not_reported`.
+  `ProbeWarning` gains `container_index` and `container_track_type`
+  (`ContainerTrackType`: the Matroska TrackType, MP4 handler or TS
+  stream_type).
+- `StreamMetadata` gains `container_index`, the track's position among all
+  of the container's tracks in file order (Matroska, MP4/QuickTime and TS),
+  and `id_source` (`StreamIdSource`), which tells a container id from a
+  positional one. An MP4 track without a usable id now takes its `track_ID`.
+- The selected video skips cover art in Motion JPEG, PNG and GIF when the
+  file has other video, and prefers a known video codec over an unidentified
+  one. Matroska and MP4 deep probes and durations follow the same choice.
+  GIF is a recognised video codec.
+- `HdrCapabilities::hdr10plus_examined` says whether the stream's frames were
+  read for HDR10+ metadata, so an absent `hdr10plus` can be told from one
+  that was never looked for.
+- `caption::CEA_608` and `caption::CEA_708` name the values of
+  `CaptionService::standard`.
+- MP4/QuickTime cover pictures (`covr` items in `moov/udta/meta/ilst` or
+  `moov/meta/ilst`) are reported as `attachments`, at most 64, each with
+  its size, media type (JPEG, PNG or BMP) and position in the file.
+  `Attachment` gains `data_offset`, which Matroska attachments also fill.
+- QuickTime closed caption tracks (`c608`, `c708`) report their codec:
+  `Codec::Eia608` (`eia_608`) and `Codec::Eia708` (`eia_708`), both new.
+- Matroska video reports `rotation_degrees` from a rectangular Projection's
+  ProjectionPoseRoll, in the same sense and range as the MP4 track matrix.
+  The `rotation_degrees` documentation now states that sense:
+  counter-clockwise, in [-180, 180).
+- MPEG-TS Opus streams report their channel count from the Opus audio
+  descriptor (DVB extension descriptor `0x80`, channel_config_code 0 to 8),
+  and a sample rate of 48 kHz.
+- `ANALYSIS_REVISION` is 4, so stored analyses from earlier versions are
+  refreshed.
+
 ## 0.1.0 - 2026-11-24
 
 - Adds the parser: `probe`, `probe_path`, `probe_source` and `probe_disc`

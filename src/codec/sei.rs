@@ -69,7 +69,13 @@ fn digital_services(
             return None;
         }
         if size > 0 {
-            service(services, track, "CEA-708", Some(number), report);
+            service(
+                services,
+                track,
+                crate::caption::CEA_708,
+                Some(number),
+                report,
+            );
         }
     }
     Some(())
@@ -111,7 +117,7 @@ fn captions(
                     0x1c => Some(2 + field * 2),
                     _ => None,
                 };
-                service(services, track, "CEA-608", channel, report);
+                service(services, track, crate::caption::CEA_608, channel, report);
             }
             kind => {
                 if kind == 3 {
@@ -131,13 +137,13 @@ fn captions(
                         digital.clear();
                     }
                 } else if kind == 2 {
-                    service(services, track, "CEA-708", None, report);
+                    service(services, track, crate::caption::CEA_708, None, report);
                 }
             }
         }
     }
     if expected.is_some() {
-        service(services, track, "CEA-708", None, report);
+        service(services, track, crate::caption::CEA_708, None, report);
         incomplete(track, report, false);
     }
 }
@@ -265,6 +271,13 @@ fn nal(
     }
 }
 
+/// Records that a coded frame of a codec whose SEI can carry HDR10+ was read.
+fn mark_hdr10plus_examined(track: &mut RawTrack) {
+    if matches!(track.codec_name, Some(Codec::H264 | Codec::Hevc)) {
+        track.metadata.hdr.hdr10plus_examined = true;
+    }
+}
+
 pub(crate) fn length_prefixed(
     data: &[u8],
     length_size: usize,
@@ -276,6 +289,7 @@ pub(crate) fn length_prefixed(
         incomplete(track, report, false);
         return;
     }
+    mark_hdr10plus_examined(track);
     let mut at = 0;
     for _ in 0..256 {
         if at == data.len() {
@@ -311,6 +325,7 @@ pub(crate) fn annex_b(
     report: &mut ProbeReport,
     services: &mut Vec<CaptionService>,
 ) {
+    mark_hdr10plus_examined(track);
     let mut start = None;
     let mut count = 0;
     let mut cursor = 0;
@@ -368,6 +383,7 @@ mod tests {
             report: &mut ProbeReport,
             services: &mut Vec<CaptionService>,
         ) {
+            mark_hdr10plus_examined(track);
             let mut start = None;
             let mut count = 0;
             for (at, bytes) in data.windows(3).enumerate() {
@@ -448,14 +464,14 @@ mod tests {
             assert!(
                 services
                     .iter()
-                    .any(|service| service.standard == "CEA-608"
+                    .any(|service| service.standard == crate::caption::CEA_608
                         && service.service_number == Some(1)),
                 "{codec}: {services:?}"
             );
             assert!(
                 services
                     .iter()
-                    .any(|service| service.standard == "CEA-708"
+                    .any(|service| service.standard == crate::caption::CEA_708
                         && service.service_number == Some(1)),
                 "{codec}: {services:?}"
             );
@@ -498,20 +514,74 @@ mod tests {
     }
 
     #[test]
+    fn reading_a_frame_marks_hdr10plus_as_examined_only_for_codecs_that_carry_it() {
+        let frame = [vec![0, 0, 1], sei_nal(true, &[(4, caption_payload())])].concat();
+        for (codec, examined) in [
+            (Codec::Hevc, true),
+            (Codec::H264, true),
+            (Codec::Mpeg2Video, false),
+        ] {
+            let mut track = RawTrack {
+                codec_name: Some(codec.clone()),
+                ..Default::default()
+            };
+            annex_b(
+                &frame,
+                &mut track,
+                &mut ProbeReport::default(),
+                &mut Vec::new(),
+            );
+            assert_eq!(track.metadata.hdr.hdr10plus_examined, examined, "{codec:?}");
+            assert_eq!(track.metadata.hdr.hdr10plus, None, "{codec:?}");
+        }
+        // A frame whose length prefix cannot be read was not examined.
+        let mut track = RawTrack {
+            codec_name: Some(Codec::Hevc),
+            ..Default::default()
+        };
+        length_prefixed(
+            &[],
+            0,
+            &mut track,
+            &mut ProbeReport::default(),
+            &mut Vec::new(),
+        );
+        assert!(!track.metadata.hdr.hdr10plus_examined);
+    }
+
+    #[test]
     fn caption_inventory_exhaustion_is_observable_without_duplicate_warnings() {
         let mut services = Vec::new();
         let mut report = ProbeReport::default();
         for id in 0..256 {
             let mut track = RawTrack::default();
             track.metadata.id = Some(id.to_string());
-            service(&mut services, &track, "CEA-708", Some(1), &mut report);
+            service(
+                &mut services,
+                &track,
+                crate::caption::CEA_708,
+                Some(1),
+                &mut report,
+            );
         }
         let mut track = RawTrack::default();
         track.metadata.id = Some("255".into());
-        service(&mut services, &track, "CEA-708", Some(1), &mut report);
+        service(
+            &mut services,
+            &track,
+            crate::caption::CEA_708,
+            Some(1),
+            &mut report,
+        );
         assert!(report.warnings.is_empty());
         for _ in 0..2 {
-            service(&mut services, &track, "CEA-708", Some(2), &mut report);
+            service(
+                &mut services,
+                &track,
+                crate::caption::CEA_708,
+                Some(2),
+                &mut report,
+            );
         }
         assert_eq!(services.len(), 256);
         assert!(report.budget_exhausted);

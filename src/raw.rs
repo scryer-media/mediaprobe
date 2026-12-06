@@ -66,6 +66,46 @@ impl RawTrack {
     }
 }
 
+/// The warning for a track the container declares but the stream list leaves
+/// out: `code` is [`warning::STREAM_NOT_REPORTED`](crate::warning::STREAM_NOT_REPORTED)
+/// or [`warning::CHAPTER_TEXT_STREAM_NOT_REPORTED`](crate::warning::CHAPTER_TEXT_STREAM_NOT_REPORTED).
+/// It leaves the probe status alone: the track is described, not lost.
+pub(crate) fn unreported_track(
+    code: &str,
+    id: Option<String>,
+    container_index: usize,
+    track_type: Option<crate::ContainerTrackType>,
+) -> crate::ProbeWarning {
+    let message = match code {
+        crate::warning::CHAPTER_TEXT_STREAM_NOT_REPORTED => {
+            "A text track holds chapter titles and is reported as chapters, not as a stream"
+        }
+        _ => "A track that carries no audio, video or subtitles is not reported as a stream",
+    };
+    crate::ProbeWarning {
+        code: code.into(),
+        message: message.into(),
+        stream_id: id,
+        container_index: u32::try_from(container_index).ok(),
+        container_track_type: track_type,
+        ..Default::default()
+    }
+}
+
+/// An MP4 handler type as four characters, with `?` for bytes outside
+/// printable ASCII.
+pub(crate) fn fourcc_text(code: [u8; 4]) -> String {
+    code.iter()
+        .map(|&byte| {
+            if byte.is_ascii_graphic() || byte == b' ' {
+                char::from(byte)
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
 /// Parsed container-level metadata.
 #[derive(Debug, Clone)]
 pub(crate) struct RawContainer {

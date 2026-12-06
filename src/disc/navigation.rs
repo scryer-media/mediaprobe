@@ -528,6 +528,7 @@ fn dvd_streams(data: &[u8], pgc: &[u8]) -> Result<Vec<crate::StreamDetail>> {
         ..Default::default()
     };
     video.metadata.id = Some("00e0".into());
+    video.metadata.id_source = Some(crate::StreamIdSource::Container);
     video.metadata.display_aspect_ratio = match (attributes[0] >> 2) & 3 {
         0 => Rational::new(4, 3),
         3 => Rational::new(16, 9),
@@ -564,6 +565,7 @@ fn dvd_streams(data: &[u8], pgc: &[u8]) -> Result<Vec<crate::StreamDetail>> {
             ..Default::default()
         };
         stream.metadata.id = Some(format!("{id:04x}"));
+        stream.metadata.id_source = Some(crate::StreamIdSource::Container);
         stream.metadata.original_language = language;
         stream.metadata.language_provenance = if stream.language.is_some() {
             Provenance::Container
@@ -628,6 +630,7 @@ fn dvd_streams(data: &[u8], pgc: &[u8]) -> Result<Vec<crate::StreamDetail>> {
                 ..Default::default()
             };
             stream.metadata.id = Some(id);
+            stream.metadata.id_source = Some(crate::StreamIdSource::Container);
             stream.metadata.original_language = language.clone();
             stream.metadata.language_provenance = if language.is_some() {
                 Provenance::Container

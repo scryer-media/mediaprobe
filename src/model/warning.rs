@@ -43,6 +43,16 @@ warning_codes! {
     AUDIO_CHANNEL_MAPPING_UNSUPPORTED = "audio_channel_mapping_unsupported";
     /// FLAC metadata blocks were incomplete or past the inspection limit.
     FLAC_METADATA_INCOMPLETE = "flac_metadata_incomplete";
+    /// The container declares a track that is not reported as a stream: a
+    /// data, timecode, metadata or menu track, or one whose media kind the
+    /// parser cannot tell. `stream_id` is the container's id for the track,
+    /// and `container_index` and `container_track_type` say where and what
+    /// it is. The probe's status is unchanged.
+    STREAM_NOT_REPORTED = "stream_not_reported";
+    /// An MP4 or QuickTime text track holds chapter titles, so it is read as
+    /// chapters and not reported as a subtitle stream. Carries the same
+    /// fields as [`STREAM_NOT_REPORTED`].
+    CHAPTER_TEXT_STREAM_NOT_REPORTED = "chapter_text_stream_not_reported";
     /// Container and bitstream color signaling disagree; the bitstream wins.
     COLOR_SIGNALING_CONFLICT = "color_signaling_conflict";
     /// AV1 header enrichment met incomplete, malformed or bounded data.

@@ -70,7 +70,7 @@ pub(crate) fn parse_ps(source: &mut dyn MediaSource) -> Result<RawContainer, Pro
                 message: "Sampled PES timestamps are invalid; stream duration remains unknown"
                     .into(),
                 stream_id: track.metadata.id.clone(),
-                offset: None,
+                ..Default::default()
             });
         }
         if kind == TrackKind::Video {
@@ -85,7 +85,7 @@ pub(crate) fn parse_ps(source: &mut dyn MediaSource) -> Result<RawContainer, Pro
                 code: warning::PROGRAM_CODEC_UNKNOWN.into(),
                 message: "Bounded PES sampling did not identify the elementary codec".into(),
                 stream_id: track.metadata.id.clone(),
-                offset: None,
+                ..Default::default()
             });
         }
         if kind == TrackKind::Video {

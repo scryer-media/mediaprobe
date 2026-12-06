@@ -1184,6 +1184,11 @@ fn mkv_inventory_io_is_independent_of_remux_size() {
         );
         assert_eq!(analysis.chapters[0].title.as_deref(), Some("Opening"));
         assert_eq!(analysis.attachments[0].name.as_deref(), Some("font.ttf"));
+        // The attachment's 16 data bytes end the file.
+        let file_len = source.head.len() as u64
+            + source.cluster_span * source.cluster_count
+            + source.tail.len() as u64;
+        assert_eq!(analysis.attachments[0].data_offset, Some(file_len - 16));
         assert!(analysis.report.budget_exhausted);
         assert!(
             analysis
@@ -1424,4 +1429,89 @@ fn a_matroska_file_past_the_track_limit_keeps_the_first_tracks_and_says_so() {
                 && warning.message.contains("track inventory stops")
         }));
     }
+}
+
+#[test]
+fn non_media_track_entries_are_named_in_warnings_with_their_position() {
+    let entry = |number: u64, track_type: u64, codec_id: &[u8]| {
+        let mut payload = make_uint_element(&[0xd7], number);
+        payload.extend(make_uint_element(&[0x83], track_type));
+        payload.extend(make_ebml_element(&[0x86], codec_id));
+        make_ebml_element(&[0xae], &payload)
+    };
+    let payload = [
+        entry(1, 1, b"V_MPEG4/ISO/AVC"),
+        entry(2, 33, b"D_WEBVTT/METADATA"),
+        entry(3, 18, b"B_VOBBTN"),
+        entry(4, 2, b"A_AAC"),
+    ]
+    .concat();
+    let parsed = parse_mkv_tracks_payload(&payload);
+    assert!(!parsed.truncated);
+    let reported = parsed
+        .tracks
+        .iter()
+        .map(|track| {
+            (
+                track.raw.metadata.id.as_deref(),
+                track.raw.metadata.container_index,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reported, [(Some("1"), Some(0)), (Some("4"), Some(3))]);
+    let unreported = parsed
+        .unreported
+        .iter()
+        .map(|warning| {
+            (
+                warning.code.as_str(),
+                warning.stream_id.as_deref(),
+                warning.container_index,
+                warning.container_track_type.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        unreported,
+        [
+            (
+                warning::STREAM_NOT_REPORTED,
+                Some("2"),
+                Some(1),
+                Some(crate::ContainerTrackType::MatroskaTrackType(33)),
+            ),
+            (
+                warning::STREAM_NOT_REPORTED,
+                Some("3"),
+                Some(2),
+                Some(crate::ContainerTrackType::MatroskaTrackType(18)),
+            ),
+        ]
+    );
+}
+
+#[test]
+fn projection_roll_is_the_display_rotation() {
+    let rectangular = |roll: f64| projection_rotation(Some(0), [Some(0.0), Some(0.0), Some(roll)]);
+    // ffmpeg writes a clockwise quarter turn as a roll of -90, the value the
+    // MP4 track matrix gives for the same turn.
+    assert_eq!(rectangular(-90.0), Some(-90.0));
+    assert_eq!(rectangular(270.0), Some(-90.0));
+    assert_eq!(rectangular(90.0), Some(90.0));
+    assert_eq!(rectangular(180.0), Some(-180.0));
+    assert_eq!(rectangular(0.0), None);
+    assert_eq!(rectangular(f64::NAN), None);
+    // A flip, a pitched pose or a spherical projection is not a rotation.
+    assert_eq!(
+        projection_rotation(Some(0), [Some(180.0), Some(0.0), Some(90.0)]),
+        None
+    );
+    assert_eq!(
+        projection_rotation(Some(0), [Some(0.0), Some(10.0), Some(90.0)]),
+        None
+    );
+    assert_eq!(
+        projection_rotation(Some(1), [Some(0.0), Some(0.0), Some(90.0)]),
+        None
+    );
 }

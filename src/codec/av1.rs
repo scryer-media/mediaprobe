@@ -298,6 +298,7 @@ fn metadata(track: &mut RawTrack, data: &[u8]) -> Option<()> {
         4 if crate::codec::hdr10plus::scan_itu_t35_payload_for_hdr10plus(bits.data) => {
             track.has_hdr10plus = true;
             track.metadata.hdr.hdr10plus = Some(true);
+            track.metadata.hdr.hdr10plus_examined = true;
         }
         _ => {}
     }

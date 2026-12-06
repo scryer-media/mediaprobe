@@ -91,6 +91,7 @@ pub(super) fn apply_navigation(details: &mut AnalysisDetails, declared: &[Stream
                 }
                 if declaration.metadata.hdr.hdr10plus == Some(true) {
                     actual.metadata.hdr.hdr10plus = Some(true);
+                    actual.metadata.hdr.hdr10plus_examined = true;
                 }
             }
         } else {

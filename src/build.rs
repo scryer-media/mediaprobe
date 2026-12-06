@@ -2,7 +2,7 @@
 
 use crate::{
     ANALYSIS_REVISION, ChromaSubsampling, Codec, ProbeStatus, ProbeWarning, Provenance,
-    StreamDetail, StreamKind, StreamMetadata, warning,
+    StreamDetail, StreamIdSource, StreamKind, StreamMetadata, warning,
 };
 
 use crate::AnalysisDetails;
@@ -36,7 +36,15 @@ fn populate_analysis_details(raw: &mut RawContainer) {
         raw.details.duration_provenance = Provenance::Container;
     }
     for (index, track) in raw.tracks.iter_mut().enumerate() {
-        track.metadata.id.get_or_insert_with(|| index.to_string());
+        if track.metadata.id.is_none() {
+            track.metadata.id = Some(index.to_string());
+            track.metadata.id_source = Some(StreamIdSource::Position);
+        } else {
+            track
+                .metadata
+                .id_source
+                .get_or_insert(StreamIdSource::Container);
+        }
         if track.kind == TrackKind::Audio
             && let Some((code, exhausted)) = audio_config::enrich_private_header(track)
         {
@@ -133,6 +141,7 @@ fn enrich_video(track: &mut RawTrack, report: &mut crate::ProbeReport) {
     track.metadata.hdr.hlg = transfer.map(|value| value == 18);
     if track.has_hdr10plus {
         track.metadata.hdr.hdr10plus = Some(true);
+        track.metadata.hdr.hdr10plus_examined = true;
     }
     track.metadata.hdr.hdr10 = match (transfer, track.metadata.bit_depth) {
         (Some(16), Some(depth))
@@ -253,19 +262,57 @@ fn chroma_subsampling(pixel_format: &str) -> Option<ChromaSubsampling> {
     })
 }
 
+/// The video track that describes the file: the first one that is not cover
+/// art and whose codec is a video codec, else the first one that is not cover
+/// art and whose codec is unidentified. A track whose codec is known to carry
+/// something other than pictures is never chosen.
+///
+/// A still-picture codec (Motion JPEG, PNG, GIF) counts as cover art when the
+/// file has several video tracks and the container does not say otherwise.
 pub(crate) fn select_primary_video_track<'a>(
     video_tracks: &[&'a RawTrack],
 ) -> Option<&'a RawTrack> {
-    video_tracks.iter().copied().find(|track| {
-        let disposition = &track.metadata.disposition;
-        if disposition.attached_picture == Some(true) || disposition.still_image == Some(true) {
-            return false;
-        }
-        video_tracks.len() == 1
-            || disposition.attached_picture == Some(false)
-            || disposition.still_image == Some(false)
-            || !matches!(track.codec_name, Some(Codec::Mjpeg | Codec::Png))
-    })
+    let candidates: Vec<_> = video_tracks
+        .iter()
+        .map(|track| (track.codec_name.as_ref(), &track.metadata.disposition))
+        .collect();
+    primary_video_position(&candidates).map(|index| video_tracks[index])
+}
+
+/// The position of the primary video among video tracks given as their codec
+/// and disposition, by the rule [`select_primary_video_track`] describes.
+pub(crate) fn primary_video_position(
+    video_tracks: &[(Option<&Codec>, &crate::StreamDisposition)],
+) -> Option<usize> {
+    let candidates = || {
+        video_tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, (codec, disposition))| {
+                if disposition.attached_picture == Some(true)
+                    || disposition.still_image == Some(true)
+                {
+                    return false;
+                }
+                video_tracks.len() == 1
+                    || disposition.attached_picture == Some(false)
+                    || disposition.still_image == Some(false)
+                    || !is_still_picture_codec(*codec)
+            })
+    };
+    candidates()
+        .find(|(_, (codec, _))| codec.is_some_and(|codec| codec.kind() == Some(StreamKind::Video)))
+        .or_else(|| {
+            candidates().find(|(_, (codec, _))| {
+                matches!(codec, None | Some(Codec::Unknown | Codec::Other(_)))
+            })
+        })
+        .map(|(index, _)| index)
+}
+
+/// A codec that cover art and other still pictures are stored in.
+pub(crate) fn is_still_picture_codec(codec: Option<&Codec>) -> bool {
+    matches!(codec, Some(Codec::Mjpeg | Codec::Png | Codec::Gif))
 }
 
 /// Dispatch to the right codec extractor based on normalized codec name.
@@ -557,6 +604,68 @@ mod tests {
                 .metadata
                 .nominal_frame_rate_fps,
             Some(24000.0 / 1001.0)
+        );
+    }
+
+    #[test]
+    fn primary_video_prefers_a_video_codec_and_skips_still_pictures() {
+        let plain = crate::StreamDisposition::default();
+        let cover = crate::StreamDisposition {
+            attached_picture: Some(true),
+            ..Default::default()
+        };
+        let moving = crate::StreamDisposition {
+            attached_picture: Some(false),
+            ..Default::default()
+        };
+        let (h264, mjpeg, gif, unknown) = (Codec::H264, Codec::Mjpeg, Codec::Gif, Codec::Unknown);
+        for (tracks, expected) in [
+            // A video codec wins over an unidentified one listed first.
+            (
+                vec![(Some(&unknown), &plain), (Some(&h264), &plain)],
+                Some(1),
+            ),
+            // A GIF beside other video is cover art.
+            (vec![(Some(&gif), &plain), (Some(&h264), &plain)], Some(1)),
+            (vec![(Some(&h264), &cover), (Some(&mjpeg), &plain)], None),
+            // Unless the container says it is not.
+            (
+                vec![(Some(&mjpeg), &moving), (Some(&h264), &cover)],
+                Some(0),
+            ),
+            // A lone track is chosen whatever its codec.
+            (vec![(None, &plain)], Some(0)),
+            (vec![(Some(&mjpeg), &plain)], Some(0)),
+            (vec![(None, &cover)], None),
+            (vec![], None),
+        ] {
+            assert_eq!(primary_video_position(&tracks), expected, "{tracks:?}");
+        }
+    }
+
+    #[test]
+    fn a_stream_id_says_whether_the_container_or_the_position_gave_it() {
+        let mut with_id = test_track(TrackKind::Video, "h264");
+        with_id.metadata.id = Some("17".into());
+        let without_id = test_track(TrackKind::Audio, "aac");
+        let details = build_details(RawContainer {
+            format_name: "matroska".into(),
+            duration_seconds: Some(60.0),
+            num_chapters: None,
+            details: Default::default(),
+            tracks: vec![with_id, without_id],
+        });
+        let ids = details
+            .streams
+            .iter()
+            .map(|stream| (stream.metadata.id.as_deref(), stream.metadata.id_source))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            [
+                (Some("17"), Some(StreamIdSource::Container)),
+                (Some("1"), Some(StreamIdSource::Position)),
+            ]
         );
     }
 

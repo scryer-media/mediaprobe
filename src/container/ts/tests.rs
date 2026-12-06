@@ -159,8 +159,9 @@ fn transport_enrichment_reports_packet_payload_and_short_source_limits() {
             pid: 256,
             descriptors: Vec::new(),
             dovi_config: None,
+            program_registration: None,
         }];
-        let mut tracks = [build_track(&entries[0])];
+        let mut tracks = [build_track(&entries[0], &classify_entry(&entries[0]))];
         let mut report = crate::ProbeReport::default();
         enrich_tracks_from_probe(
             &mut source,
@@ -439,6 +440,238 @@ fn section(table_id: u8, id: u16, body: &[u8]) -> Vec<u8> {
     section
 }
 
+fn es_entry(
+    stream_type: u8,
+    descriptors: &[u8],
+    program_registration: Option<&[u8; 4]>,
+) -> EsEntry {
+    EsEntry {
+        program_id: 1,
+        stream_type,
+        pid: 0x100,
+        descriptors: descriptors.to_vec(),
+        dovi_config: None,
+        program_registration: program_registration.copied(),
+    }
+}
+
+#[test]
+fn program_map_entries_are_classified_by_type_registration_and_descriptors() {
+    let mut cases: Vec<(EsEntry, StreamClass)> = vec![
+        (
+            es_entry(0x1b, &[], None),
+            StreamClass::Media(TrackKind::Video, Codec::H264),
+        ),
+        // SCTE 35 splice data, by registration or by cue descriptor.
+        (es_entry(0x86, &[], Some(b"CUEI")), StreamClass::Data),
+        (es_entry(0x86, &[0x8a, 1, 0], None), StreamClass::Data),
+        (
+            es_entry(0x86, &[0x05, 4, b'C', b'U', b'E', b'I'], None),
+            StreamClass::Data,
+        ),
+        // A Blu-ray program's 0x86 is DTS-HD MA.
+        (
+            es_entry(0x86, &[], Some(b"HDMV")),
+            StreamClass::Media(TrackKind::Audio, Codec::Dts),
+        ),
+        (
+            es_entry(0x86, &[], None),
+            StreamClass::IdentifiedByPayload(Codec::Dts),
+        ),
+        (
+            es_entry(0x80, &[], Some(b"HDMV")),
+            StreamClass::Media(TrackKind::Audio, Codec::PcmBluray),
+        ),
+        (es_entry(0x80, &[], None), StreamClass::Data),
+        (
+            es_entry(0x06, &[0x6a, 0], None),
+            StreamClass::Media(TrackKind::Audio, Codec::Ac3),
+        ),
+        (
+            es_entry(0x06, &[0x05, 4, b'O', b'p', b'u', b's'], None),
+            StreamClass::Media(TrackKind::Audio, Codec::Opus),
+        ),
+        (
+            es_entry(0x06, &[0x05, 4, b'B', b'S', b'S', b'D'], None),
+            StreamClass::Media(TrackKind::Audio, Codec::S302m),
+        ),
+        (
+            es_entry(0x06, &[], None),
+            StreamClass::IdentifiedByPayload(Codec::Unknown),
+        ),
+        // ID3 timed metadata.
+        (es_entry(0x15, &[], None), StreamClass::Data),
+        // ATSC AC-3 and E-AC-3 need no Blu-ray program.
+        (
+            es_entry(0x81, &[], None),
+            StreamClass::Media(TrackKind::Audio, Codec::Ac3),
+        ),
+        (
+            es_entry(0x87, &[], None),
+            StreamClass::Media(TrackKind::Audio, Codec::Eac3),
+        ),
+    ];
+    // Blu-ray assignments: the codec on an HDMV program (by program or
+    // stream registration), a frame of it to be found elsewhere.
+    for (stream_type, codec) in [
+        (0x82, Codec::Dts),
+        (0x83, Codec::TrueHd),
+        (0x84, Codec::Eac3),
+        (0x85, Codec::Dts),
+        (0xa1, Codec::Eac3),
+        (0xa2, Codec::Dts),
+    ] {
+        cases.push((
+            es_entry(stream_type, &[], Some(b"HDMV")),
+            StreamClass::Media(TrackKind::Audio, codec.clone()),
+        ));
+        cases.push((
+            es_entry(stream_type, &[0x05, 4, b'H', b'D', b'M', b'V'], None),
+            StreamClass::Media(TrackKind::Audio, codec.clone()),
+        ));
+        cases.push((
+            es_entry(stream_type, &[], None),
+            StreamClass::IdentifiedByPayload(codec),
+        ));
+    }
+    for (entry, expected) in cases {
+        assert_eq!(
+            classify_entry(&entry),
+            expected,
+            "stream type 0x{:02x}, descriptors {:?}",
+            entry.stream_type,
+            entry.descriptors
+        );
+    }
+    assert_eq!(stream_type_audio_profile(0x86, true), Some("DTS-HD MA"));
+    assert_eq!(stream_type_audio_profile(0x86, false), None);
+    assert_eq!(stream_type_audio_profile(0x85, true), Some("DTS-HD HRA"));
+    assert_eq!(stream_type_audio_profile(0x85, false), None);
+}
+
+#[test]
+fn pcm_headers_give_channels_sample_rate_and_sample_size() {
+    let read = |reader: fn(&[u8], &mut RawTrack), header: &[u8]| {
+        let mut track = RawTrack::default();
+        reader(header, &mut track);
+        (
+            track.channels,
+            track.metadata.sample_rate,
+            track.metadata.sample_bit_depth,
+        )
+    };
+    // Blu-ray LPCM: 3/2+LFE at 48 kHz, 24-bit; stereo at 96 kHz, 16-bit.
+    assert_eq!(
+        read(read_bluray_lpcm_header, &[0x0b, 0x40, 0x91, 0xc0]),
+        (Some(6), Some(48_000), Some(24))
+    );
+    assert_eq!(
+        read(read_bluray_lpcm_header, &[0x03, 0xc0, 0x34, 0x40]),
+        (Some(2), Some(96_000), Some(16))
+    );
+    // A reserved channel assignment, or a short payload, sets nothing.
+    assert_eq!(
+        read(read_bluray_lpcm_header, &[0, 0, 0x21, 0x40]),
+        (None, None, None)
+    );
+    assert_eq!(
+        read(read_bluray_lpcm_header, &[0, 0, 0x91]),
+        (None, None, None)
+    );
+    // SMPTE 302M: two channels at 16 bits; six channels at 24 bits.
+    assert_eq!(
+        read(read_s302m_header, &[0x02, 0x00, 0x00, 0x00]),
+        (Some(2), Some(48_000), Some(16))
+    );
+    assert_eq!(
+        read(read_s302m_header, &[0x02, 0x00, 0x80, 0x20]),
+        (Some(6), Some(48_000), Some(24))
+    );
+    assert_eq!(
+        read(read_s302m_header, &[0, 0, 0, 0x30]),
+        (None, None, None)
+    );
+}
+
+#[test]
+fn data_streams_are_named_in_warnings_and_left_out_of_the_program() {
+    let pat = [0, 1, 0xf0, 0x00];
+    let mut bytes = psi_packets(PAT_PID, &section(0, 1, &pat));
+    let mut body = vec![0xe1, 0x00, 0xf0, 0x00];
+    for (stream_type, pid, descriptors) in [
+        (0x1b_u8, 0x100_u16, &[][..]),
+        (0x86, 0x101, &[0x8a, 1, 0][..]),
+        (0x15, 0x102, &[][..]),
+        (0x06, 0x103, &[][..]),
+    ] {
+        body.extend_from_slice(&[
+            stream_type,
+            0xe0 | (pid >> 8) as u8,
+            pid as u8,
+            0xf0,
+            descriptors.len() as u8,
+        ]);
+        body.extend_from_slice(descriptors);
+    }
+    bytes.extend(psi_packets(0x1000, &section(0x02, 1, &body)));
+    let raw = parse_ts_source(&mut std::io::Cursor::new(bytes), ProbeDepth::Identify).unwrap();
+
+    let reported = raw
+        .tracks
+        .iter()
+        .map(|track| {
+            (
+                track.metadata.id.as_deref(),
+                track.kind,
+                track.metadata.container_index,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reported, [(Some("256"), TrackKind::Video, Some(0))]);
+    let program_streams: Vec<_> = raw
+        .details
+        .programs
+        .iter()
+        .flat_map(|program| program.stream_ids.iter().map(String::as_str))
+        .collect();
+    assert_eq!(program_streams, ["256"]);
+    let mut unreported = raw
+        .details
+        .report
+        .warnings
+        .iter()
+        .filter(|warning| warning.code == warning::STREAM_NOT_REPORTED)
+        .map(|warning| {
+            (
+                warning.stream_id.as_deref(),
+                warning.container_index,
+                warning.container_track_type.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    unreported.sort_by_key(|(_, index, _)| *index);
+    assert_eq!(
+        unreported,
+        [
+            (
+                Some("257"),
+                Some(1),
+                Some(crate::ContainerTrackType::TsStreamType(0x86))
+            ),
+            (
+                Some("258"),
+                Some(2),
+                Some(crate::ContainerTrackType::TsStreamType(0x15))
+            ),
+            (
+                Some("259"),
+                Some(3),
+                Some(crate::ContainerTrackType::TsStreamType(0x06))
+            ),
+        ]
+    );
+}
+
 /// A transport stream whose programs each declare as many streams as one PMT
 /// section holds.
 fn crowded_program_map(programs: u16) -> (Vec<u8>, usize) {
@@ -454,7 +687,7 @@ fn crowded_program_map(programs: u16) -> (Vec<u8>, usize) {
     for program in 0..programs {
         let mut body = vec![0xe1, 0x00, 0xf0, 0x00];
         for _ in 0..PER_PROGRAM {
-            body.extend_from_slice(&[0x06, 0xe0 | (next_pid >> 8) as u8, next_pid as u8, 0xf0, 0]);
+            body.extend_from_slice(&[0x0f, 0xe0 | (next_pid >> 8) as u8, next_pid as u8, 0xf0, 0]);
             next_pid += 1;
         }
         let pmt = section(0x02, program + 1, &body);
@@ -579,4 +812,18 @@ fn short_streams_scan_for_timestamps_with_buffers_sized_to_the_file() {
             .filter(|(kind, _, _)| *kind == 'r')
             .all(|(_, asked, read)| asked > read)
     );
+}
+
+#[test]
+fn opus_descriptor_states_the_channel_count() {
+    // Registration descriptor, then the Opus audio descriptor.
+    let descriptors = |code: u8| [&b"\x05\x04Opus"[..], &[0x7F, 2, 0x80, code][..]].concat();
+    assert_eq!(opus_descriptor_channels(&descriptors(2)), Some(2));
+    assert_eq!(opus_descriptor_channels(&descriptors(6)), Some(6));
+    assert_eq!(opus_descriptor_channels(&descriptors(0)), Some(2));
+    assert_eq!(opus_descriptor_channels(&descriptors(0x80)), None);
+    assert_eq!(opus_descriptor_channels(&descriptors(0x82)), None);
+    // A supplementary audio descriptor is a different extension.
+    assert_eq!(opus_descriptor_channels(&[0x7F, 2, 0x06, 2]), None);
+    assert_eq!(opus_descriptor_channels(&[0x7F, 1, 0x80]), None);
 }

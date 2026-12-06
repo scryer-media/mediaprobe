@@ -1260,6 +1260,81 @@ fn mov_with_video_tracks(count: u32, first_id: impl Fn(u32) -> u32) -> Vec<u8> {
 }
 
 #[test]
+fn a_timecode_track_is_named_in_a_warning_and_kept_out_of_the_streams() {
+    let trak = |id: u32, handler: &[u8; 4]| {
+        let mut tkhd = vec![0_u8; 84];
+        tkhd[3] = MOV_TKHD_FLAG_ENABLED as u8;
+        tkhd[12..16].copy_from_slice(&id.to_be_bytes());
+        let mdia = make_box(b"mdia", &make_hdlr_box(0, handler, [0; 3], b"\0"));
+        make_box(b"trak", &[make_box(b"tkhd", &tkhd), mdia].concat())
+    };
+    let mut mvhd = [0; 24];
+    mvhd[2] = 1000;
+    let traks = [trak(1, b"vide"), trak(7, b"tmcd"), trak(3, b"vide")].concat();
+    let file = [
+        make_box(b"ftyp", b"isom\0\0\0\0isom"),
+        make_box(b"moov", &[full_box(b"mvhd", 0, &mvhd), traks].concat()),
+    ]
+    .concat();
+    let raw = parse_mp4_source(&mut Cursor::new(file), "mp4", ProbeDepth::Full).unwrap();
+
+    let reported = raw
+        .tracks
+        .iter()
+        .map(|track| (track.metadata.id.as_deref(), track.metadata.container_index))
+        .collect::<Vec<_>>();
+    assert_eq!(reported, [(Some("1"), Some(0)), (Some("3"), Some(2))]);
+    let unreported = raw
+        .details
+        .report
+        .warnings
+        .iter()
+        .filter(|warning| warning.code == warning::STREAM_NOT_REPORTED)
+        .collect::<Vec<_>>();
+    assert_eq!(unreported.len(), 1);
+    assert_eq!(unreported[0].stream_id.as_deref(), Some("7"));
+    assert_eq!(unreported[0].container_index, Some(1));
+    assert_eq!(
+        unreported[0].container_track_type,
+        Some(crate::ContainerTrackType::Mp4Handler("tmcd".to_owned()))
+    );
+}
+
+#[test]
+fn closed_caption_tracks_name_their_codec() {
+    for (fourcc, codec) in [(b"c608", Codec::Eia608), (b"c708", Codec::Eia708)] {
+        let mut tkhd = vec![0_u8; 84];
+        tkhd[3] = MOV_TKHD_FLAG_ENABLED as u8;
+        tkhd[12..16].copy_from_slice(&2_u32.to_be_bytes());
+        let mut stsd = full_box(b"stsd", 0, &[1]);
+        stsd.extend_from_slice(&make_box(fourcc, &[0, 0, 0, 0, 0, 0, 0, 1]));
+        let size = stsd.len() as u32;
+        let stbl = make_box(b"stbl", &with_declared_size(stsd, size));
+        let mdia = make_box(
+            b"mdia",
+            &[
+                make_hdlr_box(0, b"clcp", [0; 3], b"\0"),
+                make_box(b"minf", &stbl),
+            ]
+            .concat(),
+        );
+        let trak = make_box(b"trak", &[make_box(b"tkhd", &tkhd), mdia].concat());
+        let mut mvhd = [0; 24];
+        mvhd[2] = 1000;
+        let file = [
+            make_box(b"ftyp", b"qt  \0\0\0\0qt  "),
+            make_box(b"moov", &[full_box(b"mvhd", 0, &mvhd), trak].concat()),
+        ]
+        .concat();
+        let raw = parse_mp4_source(&mut Cursor::new(file), "mov", ProbeDepth::Full).unwrap();
+
+        assert_eq!(raw.tracks.len(), 1, "{fourcc:?}");
+        assert_eq!(raw.tracks[0].kind, TrackKind::Subtitle);
+        assert_eq!(raw.tracks[0].codec_name, Some(codec));
+    }
+}
+
+#[test]
 fn a_movie_past_the_track_limit_keeps_the_first_tracks_and_says_so() {
     let small = parse_mp4_source(
         &mut Cursor::new(mov_with_video_tracks(3, |index| index + 1)),
@@ -1438,4 +1513,66 @@ fn box_walk_with_level_cursors_visits_as_the_queued_walk_did() {
         }
     }
     assert!(nested > 0, "the generated trees must nest");
+}
+
+#[test]
+fn cover_pictures_are_attachments_located_in_the_file() {
+    let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4, 5, 6];
+    let png = b"\x89PNG\r\n\x1a\nIHDR".to_vec();
+    let data = |kind: u8, picture: &[u8]| {
+        make_box(
+            b"data",
+            &[&[0, 0, 0, kind, 0, 0, 0, 0][..], picture].concat(),
+        )
+    };
+    // A JPEG named by its data type, and a PNG whose type says only
+    // "binary" and is known from its first bytes.
+    let covr = make_box(b"covr", &[data(13, &jpeg), data(0, &png)].concat());
+    let ilst = make_box(
+        b"ilst",
+        &[make_box(b"\xa9nam", &data(1, b"x")), covr].concat(),
+    );
+    let meta = make_meta_box(&[make_hdlr_box(0, b"mdir", [0; 3], b"\0"), ilst].concat());
+    let mut mvhd = [0; 24];
+    mvhd[2] = 1000;
+    let moov = make_box(
+        b"moov",
+        &[full_box(b"mvhd", 0, &mvhd), make_box(b"udta", &meta)].concat(),
+    );
+    // Picture bytes before the movie and an hdlr name the sanitizer moves
+    // must not shift the offsets.
+    let mdat = make_box(b"mdat", &[0x55; 333]);
+    let file = [make_box(b"ftyp", b"isom\0\0\0\0isom"), mdat, moov].concat();
+    let raw = parse_mp4_source(&mut Cursor::new(file.clone()), "mp4", ProbeDepth::Full).unwrap();
+
+    let covers = &raw.details.attachments;
+    assert_eq!(covers.len(), 2);
+    for (cover, picture, media_type) in [
+        (&covers[0], &jpeg[..], "image/jpeg"),
+        (&covers[1], &png[..], "image/png"),
+    ] {
+        assert_eq!(cover.media_type.as_deref(), Some(media_type));
+        assert_eq!(cover.size_bytes, picture.len() as u64);
+        let at = cover.data_offset.unwrap() as usize;
+        assert_eq!(&file[at..at + picture.len()], picture);
+    }
+    assert_eq!((covers[0].id.as_str(), covers[1].id.as_str()), ("0", "1"));
+}
+
+#[test]
+fn cover_inventory_is_bounded() {
+    let picture = make_box(b"data", &[0, 0, 0, 13, 0, 0, 0, 0, 0xFF, 0xD8, 0xFF]);
+    let moov = |count: usize| {
+        let covr = make_box(b"covr", &picture.repeat(count));
+        make_box(
+            b"moov",
+            &make_box(b"udta", &make_meta_box(&make_box(b"ilst", &covr))),
+        )
+    };
+    let (found, truncated) = covers::covers(&moov(covers::MAX_COVERS), &[(0, 100)]);
+    assert_eq!((found.len(), truncated), (covers::MAX_COVERS, false));
+    // moov, udta, meta and its version, ilst, covr, data, type and locale.
+    assert_eq!(found[0].data_offset, Some(100 + 8 + 8 + 12 + 8 + 8 + 16));
+    let (found, truncated) = covers::covers(&moov(covers::MAX_COVERS + 1), &[(0, 100)]);
+    assert_eq!((found.len(), truncated), (covers::MAX_COVERS, true));
 }

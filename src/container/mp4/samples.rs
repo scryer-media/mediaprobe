@@ -155,7 +155,10 @@ pub(super) fn scan_mp4_video_metadata_with_cache(
                 continue;
             };
             match parsed.raw.codec_name {
-                Some(Codec::Av1) => crate::codec::av1::enrich(&mut parsed.raw, &bytes, report),
+                Some(Codec::Av1) => {
+                    parsed.raw.metadata.hdr.hdr10plus_examined = true;
+                    crate::codec::av1::enrich(&mut parsed.raw, &bytes, report);
+                }
                 Some(Codec::H264 | Codec::Hevc) => crate::codec::sei::length_prefixed(
                     &bytes,
                     nal_length_size,

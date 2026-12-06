@@ -452,7 +452,10 @@ impl<R: crate::source::MediaSource> MkvRawScanner<R> {
                     {
                         let bytes = self.read_bytes(length.min(64 * 1024))?;
                         match track.codec_name {
-                            Some(Codec::Av1) => crate::codec::av1::enrich(track, &bytes, report),
+                            Some(Codec::Av1) => {
+                                track.metadata.hdr.hdr10plus_examined = true;
+                                crate::codec::av1::enrich(track, &bytes, report);
+                            }
                             Some(Codec::H264 | Codec::Hevc) => {
                                 let length_size = if track.codec_name == Some(Codec::H264) {
                                     track
