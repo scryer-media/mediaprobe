@@ -44,13 +44,15 @@ the checks on the unsafe code.
 
 ## Versions and pull requests
 
-- One pull request per version. Work for a version is folded into that
-  version's single branch, not stacked as per-feature pull requests.
-- The version in a pull request is the latest version published on crates.io
-  plus one increment, never more. An unpublished version heading is not a
-  baseline; collapse it into the next one rather than bumping again.
-- Any code change bumps the crate version, `Cargo.lock` and `CHANGELOG.md` in
-  the same change. `CHANGELOG.md` headings are versions only.
+- Any code change bumps the crate version, `Cargo.lock`, `fuzz/Cargo.lock`
+  and `CHANGELOG.md` in the same change. This holds for every pull request,
+  including one that follows a version not yet published: it takes the next
+  version and its own `CHANGELOG.md` heading, and is never folded into the
+  heading before it.
+- The bump is what `cargo semver-checks` says it is: the release workflow
+  runs it against the published version and refuses a patch bump that
+  carries a breaking change.
+- `CHANGELOG.md` headings are versions only.
 
 ## Repository hygiene
 
