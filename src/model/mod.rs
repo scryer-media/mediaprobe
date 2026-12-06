@@ -35,6 +35,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+pub mod caption;
 mod codec;
 pub mod formats;
 mod picture;
@@ -46,7 +47,7 @@ pub use picture::{ChromaLocation, ChromaSubsampling, HdrFormat, ParseLabelError}
 /// The version of the analysis rules that produced a record. Bumped whenever
 /// the same file would be described differently, so stored records written
 /// by an older version can be recognized and refreshed.
-pub const ANALYSIS_REVISION: u32 = DOLBY_VISION_RECORD_REVISION;
+pub const ANALYSIS_REVISION: u32 = STREAM_INVENTORY_REVISION;
 
 /// The first revision whose primary audio summary follows the authored default
 /// track rather than the highest channel count or codec rank.
@@ -55,7 +56,15 @@ const AUTHORED_PRIMARY_AUDIO_REVISION: u32 = 2;
 
 /// The first revision that reads Dolby Vision configuration from Matroska track
 /// mappings, MP4 `dvwC` boxes and 4-byte records, per track.
+#[cfg(test)]
 const DOLBY_VISION_RECORD_REVISION: u32 = 3;
+
+/// The first revision that leaves data and other non-media tracks out of the
+/// stream list (reporting each as a warning), classifies transport stream
+/// types by their registration descriptors, records each stream's container
+/// position and id source, and skips non-video codecs when choosing the
+/// primary video.
+const STREAM_INVENTORY_REVISION: u32 = 4;
 
 /// Where a fact came from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -171,10 +180,19 @@ pub struct ProbeWarning {
     /// A description for people. Wording may change between versions.
     pub message: String,
     /// The stream it concerns, matching [`StreamMetadata::id`]; `None` when it
-    /// concerns the file as a whole.
+    /// concerns the file as a whole. For a track left out of the stream list
+    /// it is the container's id for that track, which no stream carries.
     pub stream_id: Option<String>,
     /// The byte offset it concerns; `None` when no single offset applies.
     pub offset: Option<u64>,
+    /// For a warning about a track left out of the stream list, the track's
+    /// position among every track the container declares, counted the same
+    /// way as [`StreamMetadata::container_index`]; `None` otherwise.
+    pub container_index: Option<u32>,
+    /// For a warning about a track left out of the stream list, the track's
+    /// type as the container states it; `None` otherwise, or when the
+    /// container states none.
+    pub container_track_type: Option<ContainerTrackType>,
 }
 
 /// An exact fraction in lowest terms, such as a frame rate of 24000/1001.
@@ -354,8 +372,16 @@ pub struct DolbyVision {
 pub struct HdrCapabilities {
     /// A Dolby Vision configuration is present.
     pub dolby_vision: Option<bool>,
-    /// HDR10+ dynamic metadata is present.
+    /// HDR10+ dynamic metadata is present. `Some(true)` when found; never
+    /// `Some(false)`, because only a sample of frames is read. Read it with
+    /// [`hdr10plus_examined`](Self::hdr10plus_examined).
     pub hdr10plus: Option<bool>,
+    /// Whether the probe read any of this stream's coded frames looking for
+    /// HDR10+ metadata. With `hdr10plus` unset, `true` means the frames read
+    /// carried none (frames past the sample were not read) and `false` means
+    /// the stream was not examined at all, for example at the `Identify`
+    /// probe depth. Always `true` when `hdr10plus` is `Some(true)`.
+    pub hdr10plus_examined: bool,
     /// The stream meets HDR10: PQ transfer, 10-bit or deeper, and BT.2020
     /// primaries or mastering display metadata.
     pub hdr10: Option<bool>,
@@ -373,7 +399,19 @@ pub struct HdrCapabilities {
 pub struct StreamMetadata {
     /// The stream's identifier, unique within its file: the container's track
     /// number or packet identifier when it has one, else its position.
+    /// [`id_source`](Self::id_source) says which.
     pub id: Option<String>,
+    /// Where [`id`](Self::id) came from; `None` in records written before
+    /// this field existed.
+    pub id_source: Option<StreamIdSource>,
+    /// The stream's position, counting from zero, among every track the
+    /// container declares in file order, including tracks this crate leaves
+    /// out of the stream list (each reported as a
+    /// [`warning::STREAM_NOT_REPORTED`] or
+    /// [`warning::CHAPTER_TEXT_STREAM_NOT_REPORTED`] warning). Set for
+    /// Matroska (`TrackEntry` order), MP4 and QuickTime (`trak` order) and
+    /// MPEG transport streams (program map order); `None` for other formats.
+    pub container_index: Option<u32>,
     /// The program the stream belongs to, for containers with programs
     /// (MPEG transport streams); `None` elsewhere.
     pub program_id: Option<u32>,
@@ -455,6 +493,37 @@ pub struct StreamMetadata {
     /// `©nam` in another. Values that are binary or not UTF-8 are left out.
     /// Empty when the container has none or the parser does not read them.
     pub tags: BTreeMap<String, String>,
+}
+
+/// Where a stream's [`id`](StreamMetadata::id) came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum StreamIdSource {
+    /// The container's own identifier: a Matroska track number, an MP4
+    /// track id, a transport stream packet identifier (decimal), an MPEG
+    /// program stream id (hex) or the format's stream number.
+    Container,
+    /// The stream's position in the stream list, because the container gave
+    /// it no identifier.
+    Position,
+}
+
+/// A track type as the container itself states it, for a track the crate
+/// does not report as a stream.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "container", content = "value", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ContainerTrackType {
+    /// A Matroska `TrackType` number, for example 18 for buttons or 33 for
+    /// metadata.
+    MatroskaTrackType(u64),
+    /// An MP4 or QuickTime handler type (`hdlr`), as four characters, for
+    /// example `tmcd` or `meta`. Bytes outside printable ASCII are written
+    /// as `?`.
+    Mp4Handler(String),
+    /// An MPEG transport stream `stream_type` from the program map.
+    TsStreamType(u8),
 }
 
 /// The kind of media a stream carries.
@@ -650,7 +719,7 @@ pub struct Attachment {
 pub struct CaptionService {
     /// The id of the video stream that carries it.
     pub stream_id: String,
-    /// The caption standard, for example `CEA-608` or `CEA-708`.
+    /// The caption standard; see [`caption`] for every value.
     pub standard: String,
     /// The channel or service number; `None` when not stated.
     pub service_number: Option<u8>,
@@ -827,7 +896,7 @@ impl AnalysisDetails {
                 videos == 1
                     || disposition.attached_picture == Some(false)
                     || disposition.still_image == Some(false)
-                    || !matches!(stream.codec, Some(Codec::Mjpeg | Codec::Png))
+                    || !matches!(stream.codec, Some(Codec::Mjpeg | Codec::Png | Codec::Gif))
             })
             .or(Some(first))
     }
@@ -968,6 +1037,15 @@ mod tests {
         let stored_before_records = 2;
         assert!(stored_before_records < ANALYSIS_REVISION);
         const { assert!(ANALYSIS_REVISION >= DOLBY_VISION_RECORD_REVISION) };
+    }
+
+    #[test]
+    fn analyses_from_before_the_stream_inventory_are_refreshed() {
+        // Rows stored at revision 3 could list transport stream data as video
+        // or audio and carry no container positions.
+        let stored_before_inventory = 3;
+        assert!(stored_before_inventory < ANALYSIS_REVISION);
+        const { assert!(ANALYSIS_REVISION >= STREAM_INVENTORY_REVISION) };
     }
 
     #[test]

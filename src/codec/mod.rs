@@ -88,6 +88,7 @@ pub(crate) fn normalize_codec_name(codec_id: &str) -> Option<Codec> {
         "mp4v" => Codec::Mpeg4,
         "jpeg" | "mjpg" => Codec::Mjpeg,
         "png " => Codec::Png,
+        "gif " => Codec::Gif,
         "mp4a" => Codec::Aac,
         "ac-3" => Codec::Ac3,
         "ec-3" => Codec::Eac3,

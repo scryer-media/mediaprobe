@@ -1260,6 +1260,47 @@ fn mov_with_video_tracks(count: u32, first_id: impl Fn(u32) -> u32) -> Vec<u8> {
 }
 
 #[test]
+fn a_timecode_track_is_named_in_a_warning_and_kept_out_of_the_streams() {
+    let trak = |id: u32, handler: &[u8; 4]| {
+        let mut tkhd = vec![0_u8; 84];
+        tkhd[3] = MOV_TKHD_FLAG_ENABLED as u8;
+        tkhd[12..16].copy_from_slice(&id.to_be_bytes());
+        let mdia = make_box(b"mdia", &make_hdlr_box(0, handler, [0; 3], b"\0"));
+        make_box(b"trak", &[make_box(b"tkhd", &tkhd), mdia].concat())
+    };
+    let mut mvhd = [0; 24];
+    mvhd[2] = 1000;
+    let traks = [trak(1, b"vide"), trak(7, b"tmcd"), trak(3, b"vide")].concat();
+    let file = [
+        make_box(b"ftyp", b"isom\0\0\0\0isom"),
+        make_box(b"moov", &[full_box(b"mvhd", 0, &mvhd), traks].concat()),
+    ]
+    .concat();
+    let raw = parse_mp4_source(&mut Cursor::new(file), "mp4", ProbeDepth::Full).unwrap();
+
+    let reported = raw
+        .tracks
+        .iter()
+        .map(|track| (track.metadata.id.as_deref(), track.metadata.container_index))
+        .collect::<Vec<_>>();
+    assert_eq!(reported, [(Some("1"), Some(0)), (Some("3"), Some(2))]);
+    let unreported = raw
+        .details
+        .report
+        .warnings
+        .iter()
+        .filter(|warning| warning.code == warning::STREAM_NOT_REPORTED)
+        .collect::<Vec<_>>();
+    assert_eq!(unreported.len(), 1);
+    assert_eq!(unreported[0].stream_id.as_deref(), Some("7"));
+    assert_eq!(unreported[0].container_index, Some(1));
+    assert_eq!(
+        unreported[0].container_track_type,
+        Some(crate::ContainerTrackType::Mp4Handler("tmcd".to_owned()))
+    );
+}
+
+#[test]
 fn a_movie_past_the_track_limit_keeps_the_first_tracks_and_says_so() {
     let small = parse_mp4_source(
         &mut Cursor::new(mov_with_video_tracks(3, |index| index + 1)),

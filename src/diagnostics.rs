@@ -267,6 +267,7 @@ fn warn(
             message: message.into(),
             stream_id: pid.map(|v| v.to_string()),
             offset,
+            ..Default::default()
         },
     );
 }
@@ -410,6 +411,7 @@ fn program_warning(
             message: message.into(),
             stream_id: Some(format!("{id:04x}")),
             offset: Some(offset),
+            ..Default::default()
         },
     );
 }

@@ -3,6 +3,37 @@
 All notable changes to this project are documented in this file. Each heading
 is a released version.
 
+## 0.2.0 - 2026-12-05
+
+- MPEG-TS: SCTE 35 splice data, ID3 and other data streams are no longer
+  reported as audio or video. A `0x86` stream is DTS-HD Master Audio only on
+  a Blu-ray (`HDMV`) program, and a private or unregistered stream that the
+  payload probe cannot identify is left out. Registration descriptors
+  (`HEVC`, `VC-1`, `AC-3`, `EAC3`, `DTS1`-`DTS3`, `Opus`, `BSSD`) identify
+  stream types that do not name a codec. Blu-ray LPCM and SMPTE 302M
+  (`Codec::S302m`, new) streams report their channels, sample rate and
+  sample size from the PES header.
+- Tracks left out of `streams` are listed as `stream_not_reported` warnings,
+  and MP4 chapter text tracks as `chapter_text_stream_not_reported`.
+  `ProbeWarning` gains `container_index` and `container_track_type`
+  (`ContainerTrackType`: the Matroska TrackType, MP4 handler or TS
+  stream_type).
+- `StreamMetadata` gains `container_index`, the track's position among all
+  of the container's tracks in file order (Matroska, MP4/QuickTime and TS),
+  and `id_source` (`StreamIdSource`), which tells a container id from a
+  positional one. An MP4 track without a usable id now takes its `track_ID`.
+- The selected video skips cover art in Motion JPEG, PNG and GIF when the
+  file has other video, and prefers a known video codec over an unidentified
+  one. Matroska and MP4 deep probes and durations follow the same choice.
+  GIF is a recognised video codec.
+- `HdrCapabilities::hdr10plus_examined` says whether the stream's frames were
+  read for HDR10+ metadata, so an absent `hdr10plus` can be told from one
+  that was never looked for.
+- `caption::CEA_608` and `caption::CEA_708` name the values of
+  `CaptionService::standard`.
+- `ANALYSIS_REVISION` is 4, so stored analyses from earlier versions are
+  refreshed.
+
 ## 0.1.0 - 2026-11-24
 
 - Adds the parser: `probe`, `probe_path`, `probe_source` and `probe_disc`

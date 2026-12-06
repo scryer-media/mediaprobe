@@ -117,12 +117,29 @@ pub(crate) fn parse_mkv_source(
     let mut primary_video_signals = MkvTrackSignals::default();
     let mut audio_track_refs = Vec::new();
     let mut track_uids = Vec::new();
+    let unreported_tracks = header.unreported;
+    // The deep probes sample the track the published selection will choose,
+    // not a cover-art track that happens to come first.
+    let primary_video_position = {
+        let videos: Vec<_> = header
+            .tracks
+            .iter()
+            .filter(|track| track.raw.kind == TrackKind::Video)
+            .map(|track| &track.raw)
+            .collect();
+        crate::build::select_primary_video_track(&videos).and_then(|selected| {
+            header
+                .tracks
+                .iter()
+                .position(|track| std::ptr::eq(&track.raw, selected))
+        })
+    };
 
-    for parsed_track in header.tracks {
+    for (position, parsed_track) in header.tracks.into_iter().enumerate() {
         if let Some(uid) = parsed_track.uid {
             track_uids.push((uid, tracks.len()));
         }
-        if parsed_track.raw.kind == TrackKind::Video && primary_video_track_num.is_none() {
+        if primary_video_position == Some(position) {
             primary_video_track_num = Some(parsed_track.track_number);
             primary_video_index = Some(tracks.len());
             primary_video_signals = parsed_track.signals.clone();
@@ -224,6 +241,7 @@ pub(crate) fn parse_mkv_source(
         }
         if let Some(has_hdr10plus) = deep_probe.has_hdr10plus {
             tracks[video_idx].has_hdr10plus = has_hdr10plus;
+            tracks[video_idx].metadata.hdr.hdr10plus_examined = true;
         }
     }
 
@@ -328,6 +346,7 @@ pub(crate) fn parse_mkv_source(
     }
     details.report.budget_exhausted |= sample_report.budget_exhausted;
     details.report.warnings.extend(sample_report.warnings);
+    details.report.warnings.extend(unreported_tracks);
     if tracks_truncated {
         details.report.status = crate::ProbeStatus::Incomplete;
         details.report.budget_exhausted = true;
@@ -381,6 +400,26 @@ struct ParsedMkvHeader {
     file_size_hint: Option<u64>,
     tracks: Vec<ParsedMkvTrack>,
     tracks_truncated: bool,
+    /// One warning per track entry left out of `tracks` for its type.
+    unreported: Vec<crate::ProbeWarning>,
+}
+
+/// The entries of a `Tracks` element.
+#[derive(Debug, Default)]
+struct ParsedMkvTracks {
+    tracks: Vec<ParsedMkvTrack>,
+    /// Entries past [`super::MAX_TRACKS`] were left out.
+    truncated: bool,
+    /// One warning per entry left out because it is not audio, video or
+    /// subtitles, or names no codec.
+    unreported: Vec<crate::ProbeWarning>,
+}
+
+/// A track entry the stream list leaves out.
+#[derive(Debug)]
+struct UnreportedMkvTrack {
+    track_number: Option<u64>,
+    track_type: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -497,8 +536,11 @@ fn parse_mkv_header<R: crate::source::MediaSource>(
     }
 
     let info = info.unwrap_or_default();
-    let (tracks, tracks_truncated) =
-        tracks.ok_or_else(|| ProbeError::Malformed("matroska tracks missing".into()))?;
+    let ParsedMkvTracks {
+        tracks,
+        truncated: tracks_truncated,
+        unreported,
+    } = tracks.ok_or_else(|| ProbeError::Malformed("matroska tracks missing".into()))?;
 
     Ok(ParsedMkvHeader {
         format_name,
@@ -509,6 +551,7 @@ fn parse_mkv_header<R: crate::source::MediaSource>(
         file_size_hint,
         tracks,
         tracks_truncated,
+        unreported,
     })
 }
 
@@ -613,31 +656,48 @@ fn parse_mkv_info_payload(payload: &[u8]) -> ParsedMkvInfo {
 }
 
 /// Parses the track entries of a `Tracks` element, keeping at most
-/// [`super::MAX_TRACKS`]. The flag reports that entries past the limit were
-/// left out.
-fn parse_mkv_tracks_payload(payload: &[u8]) -> (Vec<ParsedMkvTrack>, bool) {
-    let mut tracks = Vec::new();
+/// [`super::MAX_TRACKS`] streams and as many warnings for entries left out.
+/// Each kept track records its position among all entries.
+fn parse_mkv_tracks_payload(payload: &[u8]) -> ParsedMkvTracks {
+    let mut parsed = ParsedMkvTracks::default();
     let mut current = payload;
+    let mut position = 0_usize;
     while !current.is_empty() {
         let Some((id, child_payload, consumed)) = next_ebml_element(current) else {
             break;
         };
-        if id == EBML_ID_TRACK_ENTRY
-            && let Some(track) = parse_mkv_track_entry(child_payload)
-        {
-            if tracks.len() == super::MAX_TRACKS {
-                return (tracks, true);
-            }
-            tracks.push(track);
-        }
         current = &current[consumed..];
+        if id != EBML_ID_TRACK_ENTRY {
+            continue;
+        }
+        let index = position;
+        position += 1;
+        if parsed.tracks.len() + parsed.unreported.len() == super::MAX_TRACKS {
+            parsed.truncated = true;
+            break;
+        }
+        match parse_mkv_track_entry(child_payload) {
+            Ok(mut track) => {
+                track.raw.metadata.container_index = u32::try_from(index).ok();
+                parsed.tracks.push(track);
+            }
+            Err(left_out) => parsed.unreported.push(crate::raw::unreported_track(
+                warning::STREAM_NOT_REPORTED,
+                left_out.track_number.map(|number| number.to_string()),
+                index,
+                left_out
+                    .track_type
+                    .map(crate::ContainerTrackType::MatroskaTrackType),
+            )),
+        }
     }
-    (tracks, false)
+    parsed
 }
 
-fn parse_mkv_track_entry(payload: &[u8]) -> Option<ParsedMkvTrack> {
+fn parse_mkv_track_entry(payload: &[u8]) -> Result<ParsedMkvTrack, UnreportedMkvTrack> {
     let mut track_number = None;
     let mut kind = None;
+    let mut track_type = None;
     let mut codec_id = None;
     let mut codec_private = None;
     let mut name = None;
@@ -660,7 +720,8 @@ fn parse_mkv_track_entry(payload: &[u8]) -> Option<ParsedMkvTrack> {
         match id {
             EBML_ID_TRACK_NUMBER => track_number = parse_ebml_uint(child_payload),
             EBML_ID_TRACK_TYPE => {
-                kind = parse_ebml_uint(child_payload).and_then(parse_mkv_track_type)
+                track_type = parse_ebml_uint(child_payload);
+                kind = track_type.and_then(parse_mkv_track_type);
             }
             EBML_ID_FLAG_DEFAULT => {
                 default_track = parse_ebml_uint(child_payload)
@@ -702,9 +763,13 @@ fn parse_mkv_track_entry(payload: &[u8]) -> Option<ParsedMkvTrack> {
         current = &current[consumed..];
     }
 
-    let track_number = track_number?;
-    let kind = kind?;
-    let codec_id = codec_id?;
+    let (Some(number), Some(kind), Some(codec_id)) = (track_number, kind, codec_id) else {
+        return Err(UnreportedMkvTrack {
+            track_number,
+            track_type,
+        });
+    };
+    let track_number = number;
     let signals = track_entry_signals(payload);
     let mut codec_name = normalize_pcm_codec_name(&codec_id, audio_bit_depth)
         .or_else(|| {
@@ -736,7 +801,7 @@ fn parse_mkv_track_entry(payload: &[u8]) -> Option<ParsedMkvTrack> {
     if forced {
         metadata.disposition.forced.get_or_insert(true);
     }
-    Some(ParsedMkvTrack {
+    Ok(ParsedMkvTrack {
         track_number,
         uid: find_first_direct_ebml_child(payload, 0x73c5)
             .and_then(parse_ebml_uint)

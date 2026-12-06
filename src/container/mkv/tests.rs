@@ -1425,3 +1425,62 @@ fn a_matroska_file_past_the_track_limit_keeps_the_first_tracks_and_says_so() {
         }));
     }
 }
+
+#[test]
+fn non_media_track_entries_are_named_in_warnings_with_their_position() {
+    let entry = |number: u64, track_type: u64, codec_id: &[u8]| {
+        let mut payload = make_uint_element(&[0xd7], number);
+        payload.extend(make_uint_element(&[0x83], track_type));
+        payload.extend(make_ebml_element(&[0x86], codec_id));
+        make_ebml_element(&[0xae], &payload)
+    };
+    let payload = [
+        entry(1, 1, b"V_MPEG4/ISO/AVC"),
+        entry(2, 33, b"D_WEBVTT/METADATA"),
+        entry(3, 18, b"B_VOBBTN"),
+        entry(4, 2, b"A_AAC"),
+    ]
+    .concat();
+    let parsed = parse_mkv_tracks_payload(&payload);
+    assert!(!parsed.truncated);
+    let reported = parsed
+        .tracks
+        .iter()
+        .map(|track| {
+            (
+                track.raw.metadata.id.as_deref(),
+                track.raw.metadata.container_index,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reported, [(Some("1"), Some(0)), (Some("4"), Some(3))]);
+    let unreported = parsed
+        .unreported
+        .iter()
+        .map(|warning| {
+            (
+                warning.code.as_str(),
+                warning.stream_id.as_deref(),
+                warning.container_index,
+                warning.container_track_type.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        unreported,
+        [
+            (
+                warning::STREAM_NOT_REPORTED,
+                Some("2"),
+                Some(1),
+                Some(crate::ContainerTrackType::MatroskaTrackType(33)),
+            ),
+            (
+                warning::STREAM_NOT_REPORTED,
+                Some("3"),
+                Some(2),
+                Some(crate::ContainerTrackType::MatroskaTrackType(18)),
+            ),
+        ]
+    );
+}

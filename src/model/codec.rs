@@ -112,6 +112,8 @@ codecs! {
     Mjpeg => "mjpeg", VIDEO;
     /// PNG; cover art stored as a PNG picture.
     Png => "png", VIDEO;
+    /// GIF; a still or animated picture.
+    Gif => "gif", VIDEO;
     /// Theora.
     Theora => "theora", VIDEO;
     /// Sorenson Spark (H.263 as carried in Flash video).
@@ -222,6 +224,8 @@ codecs! {
     PcmDvd => "pcm_dvd", AUDIO;
     /// Blu-ray LPCM.
     PcmBluray => "pcm_bluray", AUDIO;
+    /// SMPTE 302M PCM in an MPEG transport stream.
+    S302m => "s302m", AUDIO;
 
     /// SubRip / plain UTF-8 text subtitles.
     Subrip => "subrip", SUBTITLE;

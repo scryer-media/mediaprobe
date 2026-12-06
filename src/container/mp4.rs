@@ -100,6 +100,8 @@ impl<'a> TrackLookup<'a> {
 struct Mp4TrackMetadata {
     details: crate::StreamMetadata,
     track_id: Option<u32>,
+    /// The track's position among the movie's `trak` boxes.
+    trak_index: Option<u32>,
     handler_type: Option<[u8; 4]>,
     language: Option<String>,
     sample_entry_fourcc: Option<String>,
@@ -171,8 +173,9 @@ pub(crate) fn parse_mp4_source(
     let mut duration_seconds =
         mp4_runtime_seconds(&ctx, &metadata_by_track, format_duration_seconds);
 
+    let mut unreported_tracks = Vec::new();
     let (mut tracks, seen_track_ids, mut tracks_truncated) =
-        build_mp4_tracks(&ctx, &metadata_by_track);
+        build_mp4_tracks(&ctx, &metadata_by_track, &mut unreported_tracks);
     let mut fragment_result = timing::fragments(&prepared.metadata);
     if prepared.budget_exhausted {
         // A prefix of the fragment sequence cannot establish full-file timing
@@ -225,7 +228,10 @@ pub(crate) fn parse_mp4_source(
     let overall_bitrate_bps = duration_seconds
         .filter(|duration| *duration > 0.0)
         .map(|duration| (prepared.file_len_hint as f64 * 8.0 / duration) as u64);
-    let mut report = crate::ProbeReport::default();
+    let mut report = crate::ProbeReport {
+        warnings: unreported_tracks,
+        ..Default::default()
+    };
     report_fragment_budget(&mut report, fragment_result.budget_exhausted);
     if prepared.budget_exhausted {
         report_container_budget(&mut report);
@@ -326,10 +332,25 @@ pub(crate) fn parse_mp4_source(
     }
     // Referenced text samples carry chapter labels, not subtitle dialogue.
     tracks.retain(|track| {
-        !(track.raw.kind == TrackKind::Subtitle
+        let chapter_text = track.raw.kind == TrackKind::Subtitle
             && track
                 .track_id
-                .is_some_and(|id| parsed_metadata.chapters.chapter_track_ids.contains(&id)))
+                .is_some_and(|id| parsed_metadata.chapters.chapter_track_ids.contains(&id));
+        if chapter_text && let Some(index) = track.raw.metadata.container_index {
+            report.warnings.push(crate::raw::unreported_track(
+                warning::CHAPTER_TEXT_STREAM_NOT_REPORTED,
+                track.raw.metadata.id.clone(),
+                index as usize,
+                track
+                    .track_id
+                    .and_then(|id| metadata_by_track.get(&id))
+                    .and_then(|metadata| metadata.handler_type)
+                    .map(|handler| {
+                        crate::ContainerTrackType::Mp4Handler(crate::raw::fourcc_text(handler))
+                    }),
+            ));
+        }
+        !chapter_text
     });
     let num_chapters = if chapters.is_empty() {
         num_chapters
@@ -423,24 +444,27 @@ fn primary_mp4_video_duration_seconds(
         })
         .collect();
 
-    let selected = if video_tracks.len() <= 1 {
-        video_tracks.first().copied()
-    } else {
-        let mut selected = None;
-        for (track, metadata) in &video_tracks {
-            if !matches!(
-                mp4_video_codec_name(track, *metadata),
-                Some(Codec::Mjpeg | Codec::Png)
-            ) {
-                selected = Some((*track, *metadata));
-                break;
-            }
-        }
-        selected.or_else(|| video_tracks.first().copied())
-    };
-
-    selected
-        .and_then(|(track, _)| track_duration_seconds(track))
+    // The same choice the published selection makes, so the runtime comes
+    // from the track reported as the primary video.
+    let codecs: Vec<_> = video_tracks
+        .iter()
+        .map(|(track, metadata)| mp4_video_codec_name(track, *metadata))
+        .collect();
+    let unknown_disposition = crate::StreamDisposition::default();
+    let candidates: Vec<_> = video_tracks
+        .iter()
+        .zip(&codecs)
+        .map(|((_, metadata), codec)| {
+            (
+                codec.as_ref(),
+                metadata.map_or(&unknown_disposition, |metadata| {
+                    &metadata.details.disposition
+                }),
+            )
+        })
+        .collect();
+    crate::build::primary_video_position(&candidates)
+        .and_then(|index| track_duration_seconds(video_tracks[index].0))
         .filter(|duration| *duration > 0.0)
 }
 
@@ -727,21 +751,39 @@ fn write_box_size_at(data: &mut [u8], box_start: usize, header_size: usize, new_
 
 /// The movie's tracks, at most [`MAX_TRACKS`](super::MAX_TRACKS) of them,
 /// with the ids of every track that has a kind and whether any were left out.
+/// A track with no media kind becomes a warning in `unreported` instead.
 fn build_mp4_tracks(
     ctx: &MediaContext,
     metadata_by_track: &HashMap<u32, Mp4TrackMetadata>,
+    unreported: &mut Vec<crate::ProbeWarning>,
 ) -> (Vec<ParsedMp4Track>, HashSet<u32>, bool) {
     let mut parsed = Vec::new();
     let mut seen_track_ids = HashSet::new();
     let mut truncated = false;
 
-    for track in &ctx.tracks {
+    for (container_index, track) in ctx.tracks.iter().enumerate() {
         let meta = track
             .track_id
             .and_then(|track_id| metadata_by_track.get(&track_id));
         let kind = match track_kind_from_mp4_sources(track, meta) {
             Some(kind) => kind,
-            None => continue,
+            None => {
+                // Seen, so no metadata-only track stands in for it.
+                seen_track_ids.extend(track.track_id);
+                if unreported.len() < super::MAX_TRACKS {
+                    unreported.push(crate::raw::unreported_track(
+                        warning::STREAM_NOT_REPORTED,
+                        track.track_id.map(|id| id.to_string()),
+                        container_index,
+                        meta.and_then(|meta| meta.handler_type).map(|handler| {
+                            crate::ContainerTrackType::Mp4Handler(crate::raw::fourcc_text(handler))
+                        }),
+                    ));
+                } else {
+                    truncated = true;
+                }
+                continue;
+            }
         };
         if parsed.len() == super::MAX_TRACKS {
             // Left out, but still seen, so no metadata-only track stands in.
@@ -866,6 +908,11 @@ fn build_mp4_tracks(
         if raw.codec_name.is_none() {
             raw.codec_name = normalize_codec_name(&raw.codec_id);
         }
+        // Without the box metadata the container's track id still names it.
+        if raw.metadata.id.is_none() {
+            raw.metadata.id = track.track_id.map(|id| id.to_string());
+        }
+        raw.metadata.container_index = u32::try_from(container_index).ok();
         raw.audio_profile = detect_header_audio_profile(
             &raw.codec_id,
             raw.codec_name.as_ref(),
@@ -892,13 +939,16 @@ fn append_metadata_only_tracks(
     seen_track_ids: &HashSet<u32>,
     tracks: &mut Vec<ParsedMp4Track>,
 ) -> bool {
-    for (&track_id, metadata) in metadata_by_track {
-        if seen_track_ids.contains(&track_id) {
-            continue;
-        }
-        if track_kind_from_metadata(metadata) != Some(TrackKind::Subtitle) {
-            continue;
-        }
+    // In file order, so the stream list does not depend on hashing.
+    let mut unseen: Vec<_> = metadata_by_track
+        .iter()
+        .filter(|(track_id, metadata)| {
+            !seen_track_ids.contains(track_id)
+                && track_kind_from_metadata(metadata) == Some(TrackKind::Subtitle)
+        })
+        .collect();
+    unseen.sort_unstable_by_key(|(track_id, metadata)| (metadata.trak_index, **track_id));
+    for (&track_id, metadata) in unseen {
         if tracks.len() >= super::MAX_TRACKS {
             return true;
         }
@@ -907,10 +957,12 @@ fn append_metadata_only_tracks(
             .sample_entry_fourcc
             .clone()
             .unwrap_or_else(|| "unknown".into());
+        let mut details = metadata.details.clone();
+        details.container_index = metadata.trak_index;
         tracks.push(ParsedMp4Track {
             track_id: Some(track_id),
             raw: RawTrack {
-                metadata: metadata.details.clone(),
+                metadata: details,
                 kind: TrackKind::Subtitle,
                 codec_name: normalize_codec_name(&codec_id),
                 codec_id,

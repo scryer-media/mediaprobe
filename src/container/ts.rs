@@ -46,6 +46,9 @@ const TELETEXT_DESCRIPTOR: u8 = 0x56;
 const SUBTITLING_DESCRIPTOR: u8 = 0x59;
 const DVB_EXTENSION_DESCRIPTOR: u8 = 0x7F;
 const SUPPLEMENTARY_AUDIO_DESCRIPTOR: u8 = 0x06;
+const REGISTRATION_DESCRIPTOR: u8 = 0x05;
+/// SCTE 35 cue identifier descriptor: the stream carries splice commands.
+const CUE_IDENTIFIER_DESCRIPTOR: u8 = 0x8A;
 
 #[derive(Clone, Copy)]
 struct TsPacketLayout {
@@ -73,8 +76,24 @@ pub(crate) fn parse_ts_source(
     let mut es_entries = parse_program_map(&mut file, layout)?;
     let inventory_truncated = es_entries.len() > ELEMENTARY_STREAM_LIMIT;
     es_entries.truncate(ELEMENTARY_STREAM_LIMIT);
-    let mut tracks: Vec<RawTrack> = es_entries.iter().map(build_track).collect();
     let mut report = crate::ProbeReport::default();
+    // Data streams leave the stream list here; streams that only a payload
+    // probe can tell from data leave it after the probe, if it finds no codec.
+    let mut entries = Vec::with_capacity(es_entries.len());
+    let mut tracks: Vec<RawTrack> = Vec::with_capacity(es_entries.len());
+    let mut needs_identification = Vec::with_capacity(es_entries.len());
+    for (index, entry) in es_entries.iter().enumerate() {
+        match classify_entry(entry) {
+            StreamClass::Data => report.warnings.push(unreported_stream(entry, index)),
+            class => {
+                let mut track = build_track(entry, &class);
+                track.metadata.container_index = u32::try_from(index).ok();
+                needs_identification.push(matches!(class, StreamClass::IdentifiedByPayload(_)));
+                entries.push(entry.clone());
+                tracks.push(track);
+            }
+        }
+    }
     if inventory_truncated {
         report.status = crate::ProbeStatus::Incomplete;
         report.warnings.push(crate::ProbeWarning {
@@ -93,7 +112,7 @@ pub(crate) fn parse_ts_source(
         // discard the tracks themselves.
         if let Err(error) = enrich_tracks_from_probe(
             &mut file,
-            &es_entries,
+            &entries,
             &mut tracks,
             layout,
             &mut report,
@@ -113,7 +132,31 @@ pub(crate) fn parse_ts_source(
             });
         }
     }
-    let selected_video = tracks.iter().find(|track| track.kind == TrackKind::Video);
+    let keep: Vec<bool> = tracks
+        .iter()
+        .zip(&needs_identification)
+        .map(|(track, needs)| !needs || payload_identified(track))
+        .collect();
+    let mut kept = keep.iter();
+    entries.retain(|_| kept.next().copied().unwrap_or(true));
+    let mut kept = keep.iter();
+    tracks.retain(|track| {
+        let keep = kept.next().copied().unwrap_or(true);
+        if !keep && let Some(index) = track.metadata.container_index {
+            report.warnings.push(unreported_stream(
+                &es_entries[index as usize],
+                index as usize,
+            ));
+        }
+        keep
+    });
+    let selected_video = {
+        let videos: Vec<_> = tracks
+            .iter()
+            .filter(|track| track.kind == TrackKind::Video)
+            .collect();
+        crate::build::select_primary_video_track(&videos)
+    };
     let selected_program = selected_video.and_then(|track| track.metadata.program_id);
     let selected_pid = selected_video
         .and_then(|track| track.metadata.id.as_deref())
@@ -147,7 +190,7 @@ pub(crate) fn parse_ts_source(
         crate::Provenance::Unknown
     };
     let mut programs: Vec<crate::Program> = Vec::new();
-    for entry in &es_entries {
+    for entry in &entries {
         let id = u32::from(entry.program_id);
         if let Some(program) = programs.iter_mut().find(|program| program.id == id) {
             program.stream_ids.push(entry.pid.to_string());
@@ -190,6 +233,8 @@ struct EsEntry {
     pid: u16,
     descriptors: Vec<u8>,
     dovi_config: Option<Vec<u8>>,
+    /// The format identifier of the program's registration descriptor.
+    program_registration: Option<[u8; 4]>,
 }
 
 // ---------------------------------------------------------------------------
@@ -302,6 +347,7 @@ fn parse_pmt_section(section: &[u8]) -> Result<Vec<EsEntry>, ProbeError> {
         ));
     }
 
+    let program_registration = registration(&section[12..es_start]);
     let es_data = &section[es_start..es_end];
     let mut entries = Vec::new();
     let mut pos = 0;
@@ -323,6 +369,7 @@ fn parse_pmt_section(section: &[u8]) -> Result<Vec<EsEntry>, ProbeError> {
             pid: es_pid,
             dovi_config: extract_dovi_config(&descriptors),
             descriptors,
+            program_registration,
         });
 
         pos = desc_end;
@@ -418,8 +465,35 @@ impl PsiSectionAssembler {
 // Track building
 // ---------------------------------------------------------------------------
 
-fn build_track(es: &EsEntry) -> RawTrack {
-    let (kind, codec_name) = classify_stream_type(es.stream_type, &es.descriptors);
+/// The warning for a program map entry left out of the stream list.
+fn unreported_stream(es: &EsEntry, index: usize) -> crate::ProbeWarning {
+    crate::raw::unreported_track(
+        warning::STREAM_NOT_REPORTED,
+        Some(es.pid.to_string()),
+        index,
+        Some(crate::ContainerTrackType::TsStreamType(es.stream_type)),
+    )
+}
+
+/// Whether the payload probe identified the codec of a stream that only the
+/// probe can tell from data.
+fn payload_identified(track: &RawTrack) -> bool {
+    match track.codec_name {
+        // A DTS-labeled stream type is kept only when a DTS frame was found.
+        Some(Codec::Dts) => track.channels.is_some(),
+        Some(Codec::Unknown) | None => false,
+        Some(_) => true,
+    }
+}
+
+fn build_track(es: &EsEntry, class: &StreamClass) -> RawTrack {
+    let (kind, codec_name) = match class {
+        StreamClass::Media(kind, codec) => (*kind, codec.clone()),
+        StreamClass::IdentifiedByPayload(codec) => (TrackKind::Audio, codec.clone()),
+        StreamClass::Data => (TrackKind::Audio, Codec::Unknown),
+    };
+    let hdmv = es.program_registration == Some(*b"HDMV")
+        || registration(&es.descriptors) == Some(*b"HDMV");
 
     RawTrack {
         metadata: crate::StreamMetadata {
@@ -431,7 +505,7 @@ fn build_track(es: &EsEntry) -> RawTrack {
         kind,
         codec_id: format!("0x{:02X}", es.stream_type),
         codec_name: Some(codec_name),
-        audio_profile: stream_type_audio_profile(es.stream_type).map(str::to_owned),
+        audio_profile: stream_type_audio_profile(es.stream_type, hdmv).map(str::to_owned),
         codec_private: None,
         width: None,
         height: None,
@@ -446,16 +520,107 @@ fn build_track(es: &EsEntry) -> RawTrack {
     }
 }
 
-fn stream_type_audio_profile(stream_type: u8) -> Option<&'static str> {
+/// The audio profile a stream type implies. 0x86 means DTS-HD Master Audio
+/// only on a Blu-ray (`HDMV`) program; elsewhere it is SCTE 35 splice data.
+fn stream_type_audio_profile(stream_type: u8, hdmv: bool) -> Option<&'static str> {
     match stream_type {
         0x85 => Some("DTS-HD HRA"),
-        0x86 => Some("DTS-HD MA"),
+        0x86 if hdmv => Some("DTS-HD MA"),
         _ => None,
     }
 }
 
-fn classify_stream_type(stream_type: u8, descriptors: &[u8]) -> (TrackKind, Codec) {
-    match stream_type {
+/// What a program map entry carries.
+#[derive(Debug, Clone, PartialEq)]
+enum StreamClass {
+    /// Media of this kind and codec.
+    Media(TrackKind, Codec),
+    /// Audio only when the payload probe finds a frame (of this codec, or of
+    /// any codec for [`Codec::Unknown`]); data otherwise.
+    IdentifiedByPayload(Codec),
+    /// Not audio, video or subtitles: metadata, splice commands, menus, or a
+    /// stream type nothing identifies.
+    Data,
+}
+
+/// The format identifier of the first registration descriptor in a
+/// descriptor loop.
+fn registration(descriptors: &[u8]) -> Option<[u8; 4]> {
+    descriptor_payloads(descriptors)
+        .find(|(tag, payload)| *tag == REGISTRATION_DESCRIPTOR && payload.len() >= 4)
+        .map(|(_, payload)| [payload[0], payload[1], payload[2], payload[3]])
+}
+
+/// Each descriptor's tag and payload, stopping at a truncated descriptor.
+fn descriptor_payloads(descriptors: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    let mut rest = descriptors;
+    std::iter::from_fn(move || {
+        let (&tag, after) = rest.split_first()?;
+        let (&length, after) = after.split_first()?;
+        let payload = after.get(..usize::from(length))?;
+        rest = &after[usize::from(length)..];
+        Some((tag, payload))
+    })
+}
+
+/// The codec a registered format identifier names, for stream types that do
+/// not name one themselves.
+fn registered_codec(format: [u8; 4]) -> Option<(TrackKind, Codec)> {
+    Some(match &format {
+        b"HEVC" => (TrackKind::Video, Codec::Hevc),
+        b"VC-1" => (TrackKind::Video, Codec::Vc1),
+        b"AC-3" => (TrackKind::Audio, Codec::Ac3),
+        b"EAC3" => (TrackKind::Audio, Codec::Eac3),
+        b"DTS1" | b"DTS2" | b"DTS3" => (TrackKind::Audio, Codec::Dts),
+        b"Opus" => (TrackKind::Audio, Codec::Opus),
+        b"BSSD" => (TrackKind::Audio, Codec::S302m),
+        _ => return None,
+    })
+}
+
+fn classify_entry(es: &EsEntry) -> StreamClass {
+    let stream_registration = registration(&es.descriptors);
+    let program_or_stream = |format: &[u8; 4]| {
+        stream_registration.as_ref() == Some(format)
+            || es.program_registration.as_ref() == Some(format)
+    };
+    match es.stream_type {
+        0x86 => {
+            if program_or_stream(b"CUEI")
+                || descriptor_payloads(&es.descriptors)
+                    .any(|(tag, _)| tag == CUE_IDENTIFIER_DESCRIPTOR)
+            {
+                StreamClass::Data
+            } else if program_or_stream(b"HDMV") {
+                StreamClass::Media(TrackKind::Audio, Codec::Dts)
+            } else {
+                StreamClass::IdentifiedByPayload(Codec::Dts)
+            }
+        }
+        0x80 if program_or_stream(b"HDMV") => {
+            StreamClass::Media(TrackKind::Audio, Codec::PcmBluray)
+        }
+        0x06 => match classify_private_pes(&es.descriptors) {
+            Some((kind, codec)) => StreamClass::Media(kind, codec),
+            None => match stream_registration.and_then(registered_codec) {
+                Some((kind, codec)) => StreamClass::Media(kind, codec),
+                None => StreamClass::IdentifiedByPayload(Codec::Unknown),
+            },
+        },
+        stream_type => match classify_stream_type(stream_type) {
+            Some((kind, codec)) => StreamClass::Media(kind, codec),
+            None => match stream_registration.and_then(registered_codec) {
+                Some((kind, codec)) => StreamClass::Media(kind, codec),
+                None => StreamClass::Data,
+            },
+        },
+    }
+}
+
+/// The media a stream type names by itself; `None` for private and
+/// unassigned types, which need descriptors to identify.
+fn classify_stream_type(stream_type: u8) -> Option<(TrackKind, Codec)> {
+    Some(match stream_type {
         0x01 => (TrackKind::Video, Codec::Mpeg1Video),
         0x02 => (TrackKind::Video, Codec::Mpeg2Video),
         0x10 => (TrackKind::Video, Codec::Mpeg4),
@@ -470,20 +635,20 @@ fn classify_stream_type(stream_type: u8, descriptors: &[u8]) -> (TrackKind, Code
         0x0F => (TrackKind::Audio, Codec::Aac),
         0x11 => (TrackKind::Audio, Codec::AacLatm),
         0x81 => (TrackKind::Audio, Codec::Ac3),
-        0x82 | 0x85 | 0x86 | 0xA2 => (TrackKind::Audio, Codec::Dts),
+        0x82 | 0x85 | 0xA2 => (TrackKind::Audio, Codec::Dts),
         0x83 => (TrackKind::Audio, Codec::TrueHd),
         0x84 | 0x87 | 0xA1 | 0xC2 => (TrackKind::Audio, Codec::Eac3),
         0x90 => (TrackKind::Subtitle, Codec::HdmvPgsSubtitle),
         0x92 => (TrackKind::Subtitle, Codec::HdmvTextSubtitle),
         0xC1 => (TrackKind::Audio, Codec::Ac3),
         0xCF => (TrackKind::Audio, Codec::Aac),
-        0x06 => classify_private_pes(descriptors),
-        _ if stream_type >= 0x80 => (TrackKind::Video, Codec::Unknown),
-        _ => (TrackKind::Video, Codec::Unknown),
-    }
+        _ => return None,
+    })
 }
 
-fn classify_private_pes(descriptors: &[u8]) -> (TrackKind, Codec) {
+/// The media a private PES stream's DVB descriptors name; `None` when none
+/// does.
+fn classify_private_pes(descriptors: &[u8]) -> Option<(TrackKind, Codec)> {
     let mut pos = 0;
     while pos + 2 <= descriptors.len() {
         let tag = descriptors[pos];
@@ -491,18 +656,18 @@ fn classify_private_pes(descriptors: &[u8]) -> (TrackKind, Codec) {
         let desc_end = (pos + 2 + len).min(descriptors.len());
 
         match tag {
-            0x6A => return (TrackKind::Audio, Codec::Ac3),
-            0x7A => return (TrackKind::Audio, Codec::Eac3),
-            0x7B => return (TrackKind::Audio, Codec::Dts),
-            0x7C => return (TrackKind::Audio, Codec::Aac),
-            0x59 => return (TrackKind::Subtitle, Codec::DvbSubtitle),
-            0x56 => return (TrackKind::Subtitle, Codec::DvbTeletext),
+            0x6A => return Some((TrackKind::Audio, Codec::Ac3)),
+            0x7A => return Some((TrackKind::Audio, Codec::Eac3)),
+            0x7B => return Some((TrackKind::Audio, Codec::Dts)),
+            0x7C => return Some((TrackKind::Audio, Codec::Aac)),
+            0x59 => return Some((TrackKind::Subtitle, Codec::DvbSubtitle)),
+            0x56 => return Some((TrackKind::Subtitle, Codec::DvbTeletext)),
             _ => {}
         }
 
         pos = desc_end;
     }
-    (TrackKind::Audio, Codec::Unknown)
+    None
 }
 
 fn extract_language(kind: TrackKind, descriptors: &[u8]) -> Option<String> {
@@ -616,7 +781,7 @@ fn enrich_tracks_from_probe<T: Read + Seek>(
     let mut states = Vec::new();
     let mut state_by_pid = [None; TS_PID_COUNT];
     for (track_index, entry) in es_entries.iter().enumerate() {
-        let kind = classify_stream_type(entry.stream_type, &entry.descriptors).0;
+        let kind = tracks[track_index].kind;
         if matches!(kind, TrackKind::Video | TrackKind::Audio) {
             let state_index = states.len();
             states.push(TsStreamProbeState::new(
@@ -747,7 +912,15 @@ fn process_stream_probe_packet(
             *first_pts = pts;
         }
         state.record_pts(pts);
-        strip_pes_header(payload).unwrap_or(payload)
+        let payload = strip_pes_header(payload).unwrap_or(payload);
+        match state.codec_name {
+            Some(Codec::PcmBluray) => {
+                read_bluray_lpcm_header(payload, &mut tracks[state.track_index]);
+            }
+            Some(Codec::S302m) => read_s302m_header(payload, &mut tracks[state.track_index]),
+            _ => {}
+        }
+        payload
     } else {
         payload
     };
@@ -759,6 +932,61 @@ fn process_stream_probe_packet(
     let track_index = state.track_index;
     state.push_payload(payload, &mut tracks[track_index]);
     !was_done && state.done()
+}
+
+/// Reads the channel count, sample rate and sample size from the four-byte
+/// header that starts every Blu-ray LPCM PES payload: a 16-bit frame size, a
+/// channel assignment and sampling frequency nibble each, then two bits of
+/// sample size. Reserved codes leave the fields unset.
+fn read_bluray_lpcm_header(payload: &[u8], track: &mut RawTrack) {
+    if track.channels.is_some() {
+        return;
+    }
+    let [_, _, assignment, size, ..] = *payload else {
+        return;
+    };
+    // Channels per assignment code: mono, stereo, 3/0, 2/1, 3/1, 2/2, 3/2,
+    // 3/2+LFE, 3/4, 3/4+LFE.
+    const CHANNELS: [u8; 16] = [0, 1, 0, 2, 3, 3, 4, 4, 5, 6, 7, 8, 0, 0, 0, 0];
+    let channels = CHANNELS[usize::from(assignment >> 4)];
+    if channels == 0 {
+        return;
+    }
+    track.channels = Some(i32::from(channels));
+    track.metadata.sample_rate = match assignment & 0x0f {
+        1 => Some(48_000),
+        4 => Some(96_000),
+        5 => Some(192_000),
+        _ => None,
+    };
+    track.metadata.sample_bit_depth = match size >> 6 {
+        1 => Some(16),
+        2 => Some(20),
+        3 => Some(24),
+        _ => None,
+    };
+}
+
+/// Reads the channel count and sample size from the four-byte SMPTE 302M
+/// header that starts every PES payload: a 16-bit payload size, two bits of
+/// channel count, eight of channel identification, two of sample size and
+/// four of alignment. The sample rate is always 48 kHz.
+fn read_s302m_header(payload: &[u8], track: &mut RawTrack) {
+    if track.channels.is_some() {
+        return;
+    }
+    let [_, _, flags, size, ..] = *payload else {
+        return;
+    };
+    let sample_bit_depth = match (size >> 4) & 0x03 {
+        0 => 16,
+        1 => 20,
+        2 => 24,
+        _ => return,
+    };
+    track.channels = Some(2 * (i32::from(flags >> 6) + 1));
+    track.metadata.sample_rate = Some(48_000);
+    track.metadata.sample_bit_depth = Some(sample_bit_depth);
 }
 
 struct TsStreamProbeState {
@@ -928,7 +1156,9 @@ impl TsStreamProbeState {
             Some(Codec::AacLatm) | Some(Codec::Eac3) => {
                 track.channels.is_some() && track.audio_profile.is_some()
             }
-            Some(Codec::Mp2) | Some(Codec::Ac3) => track.channels.is_some(),
+            Some(Codec::Mp2) | Some(Codec::Ac3) | Some(Codec::PcmBluray) | Some(Codec::S302m) => {
+                track.channels.is_some()
+            }
             Some(Codec::TrueHd) => track.audio_profile.is_some(),
             Some(Codec::Dts) => {
                 track.channels.is_some()
@@ -960,7 +1190,9 @@ impl TsStreamProbeState {
             Some(Codec::AacLatm) | Some(Codec::Eac3) => {
                 track.channels.is_none() || track.audio_profile.is_none()
             }
-            Some(Codec::Mp2) | Some(Codec::Ac3) => track.channels.is_none(),
+            Some(Codec::Mp2) | Some(Codec::Ac3) | Some(Codec::PcmBluray) | Some(Codec::S302m) => {
+                track.channels.is_none()
+            }
             Some(Codec::TrueHd) => track.audio_profile.is_none(),
             Some(Codec::Dts) => !self.probe_complete(track),
             Some(Codec::Unknown) if self.kind == TrackKind::Audio => {

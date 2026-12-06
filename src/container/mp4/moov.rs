@@ -137,9 +137,12 @@ pub(super) fn parse_moov(data: &[u8], metadata: &mut HashMap<u32, Mp4TrackMetada
     if !mp4_box_name_present(data, &[*b"trak"]) {
         return;
     }
+    let mut trak_index = 0_u32;
     for_each_mp4_box(data, |header, payload| {
         if &header.name == b"trak" {
-            let track = parse_trak(payload);
+            let mut track = parse_trak(payload);
+            track.trak_index = Some(trak_index);
+            trak_index = trak_index.saturating_add(1);
             if let Some(track_id) = track.track_id {
                 metadata.insert(track_id, track);
             }
