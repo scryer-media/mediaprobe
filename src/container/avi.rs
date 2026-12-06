@@ -61,8 +61,27 @@ pub(crate) fn parse_avi_source(
         )));
     }
 
+    // A claim one byte past the end is a muxer counting a pad byte it never
+    // wrote, not truncation.
+    let mut truncation = Vec::new();
+    let mut claim = |structure, start: u64, length: u32, slack: u64| {
+        let end = start.saturating_add(8).saturating_add(u64::from(length));
+        if end > file_len.saturating_add(slack) {
+            truncation.extend(super::truncation_warning(
+                structure,
+                Some(start),
+                end,
+                file_len,
+            ));
+        }
+    };
+    // The RIFF size gets 8 bytes of slack, as a precaution against a writer
+    // that counts the RIFF header itself in the size field. No such file
+    // is known; the slack only keeps one from being reported as truncated.
+    claim(crate::ExtentStructure::RiffSize, 0, riff_chunk.len(), 8);
+
     // Collect top-level chunk offsets first to avoid borrow conflicts
-    let top_chunks = collect_child_offsets(&riff_chunk, &mut file)?;
+    let top_chunks = collect_top_level_offsets(&riff_chunk, &mut file, file_len)?;
 
     let mut duration_seconds: Option<f64> = None;
     let mut tracks = Vec::new();
@@ -88,6 +107,12 @@ pub(crate) fn parse_avi_source(
                     &mut tracks,
                 )?;
             } else if chunk_id_matches(list_type, b"movi") {
+                claim(
+                    crate::ExtentStructure::AviMovi,
+                    child.offset(),
+                    child.len(),
+                    1,
+                );
                 movi_payload_offset = Some(child.offset() + 12);
                 movi_end = child
                     .offset()
@@ -104,12 +129,20 @@ pub(crate) fn parse_avi_source(
     if let Some(offset) = idx1_offset {
         let idx1 = riff::Chunk::read(&mut file, offset)
             .map_err(|e| ProbeError::Malformed(format!("error reading idx1 chunk: {e}")))?;
+        claim(crate::ExtentStructure::AviIndex, offset, idx1.len(), 1);
+        let idx1_cut_short = offset
+            .saturating_add(8)
+            .saturating_add(u64::from(idx1.len()))
+            > file_len;
         // Complete accounting is optional. Never read a movie-sized index or
-        // divide a partial byte total by the full duration.
+        // divide a partial byte total by the full duration. An index cut
+        // short by the end of the file cannot be complete either.
         if idx1.len() <= 4 * 1024 * 1024 {
             // Index accounting only refines bitrates. An exhausted budget leaves
             // them partial; it must not discard the tracks read from hdrl.
-            if let Err(error) = apply_idx1_stream_sizes(&idx1, &mut file, &mut tracks) {
+            if !idx1_cut_short
+                && let Err(error) = apply_idx1_stream_sizes(&idx1, &mut file, &mut tracks)
+            {
                 if !file.exhausted() {
                     return Err(error);
                 }
@@ -132,6 +165,7 @@ pub(crate) fn parse_avi_source(
         }
     }
 
+    details.report.warnings.extend(truncation);
     backfill_track_bitrates(&mut tracks);
     for track in &mut tracks {
         track.raw.metadata.id = Some(track.stream_number.to_string());
@@ -309,6 +343,39 @@ fn collect_child_offsets<T: Read + Seek>(
         let child = child_result
             .map_err(|e| ProbeError::Malformed(format!("error iterating chunks: {e}")))?;
         offsets.push(child.offset());
+    }
+    Ok(offsets)
+}
+
+/// [`collect_child_offsets`] for the RIFF chunk's own children. A child that
+/// would start too close to the end of the file to hold a chunk header is
+/// one the RIFF size promises but the file lacks: the walk stops there, and
+/// the RIFF size check reports it, instead of failing the whole file.
+fn collect_top_level_offsets<T: Read + Seek>(
+    riff_chunk: &riff::Chunk,
+    stream: &mut T,
+    file_len: u64,
+) -> Result<Vec<u64>, ProbeError> {
+    let mut offsets = Vec::new();
+    let mut next = riff_chunk.offset().saturating_add(12);
+    for child_result in riff_chunk.iter(stream) {
+        match child_result {
+            Ok(child) => {
+                offsets.push(child.offset());
+                let length = u64::from(child.len());
+                next = child
+                    .offset()
+                    .saturating_add(8)
+                    .saturating_add(length)
+                    .saturating_add(length % 2);
+            }
+            Err(_) if next.saturating_add(8) > file_len => break,
+            Err(e) => {
+                return Err(ProbeError::Malformed(format!(
+                    "error iterating chunks: {e}"
+                )));
+            }
+        }
     }
     Ok(offsets)
 }

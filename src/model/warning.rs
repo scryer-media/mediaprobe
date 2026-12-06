@@ -53,6 +53,14 @@ warning_codes! {
     /// chapters and not reported as a subtitle stream. Carries the same
     /// fields as [`STREAM_NOT_REPORTED`].
     CHAPTER_TEXT_STREAM_NOT_REPORTED = "chapter_text_stream_not_reported";
+    /// The container declares content past the end of the file, so the file
+    /// was most likely cut short. `declared_extent` names the structure that
+    /// makes the claim, where it says the file ends and the file's length;
+    /// `offset` is where that structure starts (for a Matroska Segment,
+    /// where its payload starts), or `None` when no one place applies. At
+    /// most one such warning per structure, for the furthest end it
+    /// declares. The probe's status is unchanged.
+    CONTAINER_TRUNCATED = "container_truncated";
     /// Container and bitstream color signaling disagree; the bitstream wins.
     COLOR_SIGNALING_CONFLICT = "color_signaling_conflict";
     /// AV1 header enrichment met incomplete, malformed or bounded data.

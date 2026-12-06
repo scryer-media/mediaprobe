@@ -198,6 +198,76 @@ pub(super) fn sample_probe_warning(
     }
 }
 
+/// The start and end of the chunk that ends last in a track's sample table,
+/// in one pass over its chunks and sample sizes with no allocation. `None`
+/// when the table is absent, empty or inconsistent, so nothing is claimed
+/// from it.
+pub(super) fn last_chunk_extent(track: &mp4parse::Track) -> Option<(u64, u64)> {
+    let sizes = track.stsz.as_ref()?;
+    // QuickTime sound counts audio samples in `stsc`, and a constant
+    // `stsz` size is often 1 whatever the real bytes are, so compressed
+    // sound would be overstated. Only a per-sample table is trusted there.
+    if sizes.sample_size != 0 && track.track_type == mp4parse::TrackType::Audio {
+        return None;
+    }
+    let chunks = &track.stco.as_ref()?.offsets;
+    let mapping = &track.stsc.as_ref()?.samples;
+    if mapping.first()?.first_chunk != 1 {
+        return None;
+    }
+    let total = if sizes.sample_size == 0 {
+        sizes.sample_sizes.len() as u64
+    } else {
+        let mut sum = 0_u64;
+        for entry in &track.stts.as_ref()?.samples {
+            sum = sum.checked_add(u64::from(entry.sample_count))?;
+        }
+        sum
+    };
+    let mut map_index = 0;
+    let mut sample_index = 0_u64;
+    let mut furthest: Option<(u64, u64)> = None;
+    for (chunk_index, &offset) in chunks.iter().enumerate() {
+        if sample_index == total {
+            break;
+        }
+        while let Some(next) = mapping.get(map_index + 1) {
+            if next.first_chunk <= mapping[map_index].first_chunk {
+                return None;
+            }
+            if u64::from(next.first_chunk) > chunk_index as u64 + 1 {
+                break;
+            }
+            map_index += 1;
+        }
+        // A mapping that promises more samples than the table holds is held
+        // to the samples there are.
+        let count = u64::from(mapping[map_index].samples_per_chunk).min(total - sample_index);
+        if count == 0 {
+            continue;
+        }
+        let bytes = if sizes.sample_size == 0 {
+            // `count` is at most the sizes left, so the range is in bounds.
+            let first = usize::try_from(sample_index).ok()?;
+            let last = first.checked_add(usize::try_from(count).ok()?)?;
+            sizes
+                .sample_sizes
+                .get(first..last)?
+                .iter()
+                .map(|&size| u64::from(size))
+                .sum()
+        } else {
+            u64::from(sizes.sample_size).checked_mul(count)?
+        };
+        sample_index += count;
+        let end = offset.checked_add(bytes)?;
+        if furthest.is_none_or(|(_, last_end)| end > last_end) {
+            furthest = Some((offset, end));
+        }
+    }
+    furthest
+}
+
 /// Follow chunk mappings, including interleaved tracks, without walking payloads.
 pub(super) fn track_sample_ranges(track: &mp4parse::Track) -> Option<(Vec<(u64, usize)>, bool)> {
     track_sample_ranges_bounded(track, 16)
