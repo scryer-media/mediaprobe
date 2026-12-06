@@ -118,6 +118,7 @@ pub(crate) fn parse_mkv_source(
     let mut audio_track_refs = Vec::new();
     let mut track_uids = Vec::new();
     let unreported_tracks = header.unreported;
+    let truncation = header.truncation;
     // The deep probes sample the track the published selection will choose,
     // not a cover-art track that happens to come first.
     let primary_video_position = {
@@ -347,6 +348,7 @@ pub(crate) fn parse_mkv_source(
     details.report.budget_exhausted |= sample_report.budget_exhausted;
     details.report.warnings.extend(sample_report.warnings);
     details.report.warnings.extend(unreported_tracks);
+    details.report.warnings.extend(truncation);
     if tracks_truncated {
         details.report.status = crate::ProbeStatus::Incomplete;
         details.report.budget_exhausted = true;
@@ -402,6 +404,8 @@ struct ParsedMkvHeader {
     tracks_truncated: bool,
     /// One warning per track entry left out of `tracks` for its type.
     unreported: Vec<crate::ProbeWarning>,
+    /// Structures the header declares past the end of the file.
+    truncation: Vec<crate::ProbeWarning>,
 }
 
 /// The entries of a `Tracks` element.
@@ -436,6 +440,9 @@ struct MkvSeekHeadOffsets {
     info: Option<u64>,
     tracks: Option<u64>,
     chapters: Option<u64>,
+    /// The furthest position any entry gives for `Cues`, `Tags`,
+    /// `Attachments` or `Chapters`.
+    furthest_target: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -542,6 +549,33 @@ fn parse_mkv_header<R: crate::source::MediaSource>(
         unreported,
     } = tracks.ok_or_else(|| ProbeError::Malformed("matroska tracks missing".into()))?;
 
+    // An unknown-size Segment declares no end, and its seek entries are left
+    // unchecked with it.
+    let truncation = file_size_hint
+        .into_iter()
+        .filter_map(|end| {
+            super::truncation_warning(
+                crate::ExtentStructure::MatroskaSegment,
+                Some(segment_data_offset),
+                end,
+                scanner.file_len,
+            )
+        })
+        .chain(
+            offsets
+                .furthest_target
+                .filter(|_| file_size_hint.is_some())
+                .and_then(|target| {
+                    super::truncation_warning(
+                        crate::ExtentStructure::MatroskaSeekEntry,
+                        Some(target),
+                        target.saturating_add(4),
+                        scanner.file_len,
+                    )
+                }),
+        )
+        .collect();
+
     Ok(ParsedMkvHeader {
         format_name,
         timestamp_scale_ns: info.timestamp_scale_ns,
@@ -552,6 +586,7 @@ fn parse_mkv_header<R: crate::source::MediaSource>(
         tracks,
         tracks_truncated,
         unreported,
+        truncation,
     })
 }
 
@@ -600,6 +635,13 @@ fn parse_seek_head_offsets(payload: &[u8], segment_data_offset: u64) -> MkvSeekH
             let position = find_first_direct_ebml_child(child_payload, EBML_ID_SEEK_POSITION)
                 .and_then(parse_ebml_uint)
                 .and_then(|pos| segment_data_offset.checked_add(pos));
+            if let (
+                Some(EBML_ID_CUES | EBML_ID_TAGS | EBML_ID_ATTACHMENTS | EBML_ID_CHAPTERS),
+                Some(offset),
+            ) = (entry_id, position)
+            {
+                offsets.furthest_target = offsets.furthest_target.max(Some(offset));
+            }
             match (entry_id, position) {
                 (Some(EBML_ID_INFO), Some(offset)) => offsets.info = Some(offset),
                 (Some(EBML_ID_TRACKS), Some(offset)) => offsets.tracks = Some(offset),
@@ -615,6 +657,7 @@ fn parse_seek_head_offsets(payload: &[u8], segment_data_offset: u64) -> MkvSeekH
 impl MkvSeekHeadOffsets {
     fn merge(&mut self, other: Self) {
         self.seen |= other.seen;
+        self.furthest_target = self.furthest_target.max(other.furthest_target);
         if self.info.is_none() {
             self.info = other.info;
         }

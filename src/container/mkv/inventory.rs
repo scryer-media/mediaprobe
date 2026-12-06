@@ -11,8 +11,6 @@ const MAX_PREFIX_SPAN: u64 = 8 * 1024 * 1024;
 const MAX_PREFIX_HEADERS: usize = 128;
 const MAX_INDEXED_ELEMENTS: usize = 32;
 const MAX_IO_HEADERS: usize = 256;
-const EBML_ID_ATTACHMENTS: u32 = 0x1941_a469;
-const EBML_ID_TAGS: u32 = 0x1254_c367;
 
 pub(super) fn read<R: crate::source::MediaSource>(
     scanner: &mut MkvRawScanner<R>,

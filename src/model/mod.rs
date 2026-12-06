@@ -193,6 +193,71 @@ pub struct ProbeWarning {
     /// type as the container states it; `None` otherwise, or when the
     /// container states none.
     pub container_track_type: Option<ContainerTrackType>,
+    /// For a [`warning::CONTAINER_TRUNCATED`] warning, the structure whose
+    /// declared extent runs past the end of the file; `None` otherwise.
+    pub declared_extent: Option<DeclaredExtent>,
+}
+
+/// A container structure that declares the file reaches further than it
+/// does, carried by a [`warning::CONTAINER_TRUNCATED`] warning.
+///
+/// ```
+/// use mediaprobe::{DeclaredExtent, ExtentStructure};
+///
+/// let extent = DeclaredExtent {
+///     structure: ExtentStructure::Mp4TopLevelBox,
+///     declared_end: 1_500,
+///     file_length: 1_000,
+/// };
+/// assert_eq!(extent.missing_bytes(), 500);
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeclaredExtent {
+    /// Which structure makes the claim.
+    pub structure: ExtentStructure,
+    /// The byte offset the structure says the file reaches at least.
+    pub declared_end: u64,
+    /// The file's length in bytes when it was probed.
+    pub file_length: u64,
+}
+
+impl DeclaredExtent {
+    /// How many bytes the file lacks to reach
+    /// [`declared_end`](Self::declared_end).
+    #[must_use]
+    pub const fn missing_bytes(&self) -> u64 {
+        self.declared_end.saturating_sub(self.file_length)
+    }
+}
+
+/// The container structure behind a [`DeclaredExtent`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ExtentStructure {
+    /// A Matroska or WebM `Segment` with a known size.
+    MatroskaSegment,
+    /// A Matroska `SeekHead` entry for `Cues`, `Tags`, `Attachments` or
+    /// `Chapters`. The declared end is the end of the target element's
+    /// four-byte ID.
+    MatroskaSeekEntry,
+    /// An MP4 or QuickTime top-level box, most often `mdat`.
+    Mp4TopLevelBox,
+    /// An MP4 or QuickTime track's sample table: the chunk offsets (`stco`
+    /// or `co64`), samples per chunk (`stsc`) and sample sizes (`stsz`). The
+    /// declared end is where the chunk that ends last ends.
+    Mp4SampleTable,
+    /// The size in an AVI file's `RIFF` header.
+    RiffSize,
+    /// An AVI `movi` list.
+    AviMovi,
+    /// An AVI `idx1` index.
+    AviIndex,
+    /// Not recorded, or a structure this version does not know.
+    #[default]
+    #[serde(other)]
+    Unknown,
 }
 
 /// An exact fraction in lowest terms, such as a frame rate of 24000/1001.

@@ -63,3 +63,26 @@ fn corpus_matches_expectations_apart_from_known_gaps() {
         details.join("\n"),
     );
 }
+
+/// No fixture is cut short, so none may claim to be: a structure that
+/// declares content past the end of a complete file is a false positive.
+#[test]
+fn no_fixture_reports_a_truncated_container() {
+    let options = mediaprobe::ProbeOptions::new();
+    let mut flagged = Vec::new();
+    for (fixture, path) in support::required_fixtures() {
+        let Ok(details) = mediaprobe::probe_path(&path, &options) else {
+            continue;
+        };
+        for warning in &details.report.warnings {
+            if warning.code == mediaprobe::warning::CONTAINER_TRUNCATED {
+                flagged.push(format!("  {}: {:?}", fixture.name, warning.declared_extent));
+            }
+        }
+    }
+    assert!(
+        flagged.is_empty(),
+        "fixtures report a truncated container:\n{}",
+        flagged.join("\n")
+    );
+}

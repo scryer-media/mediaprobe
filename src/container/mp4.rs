@@ -51,6 +51,9 @@ struct PreparedMp4 {
     segments: Vec<covers::Segment>,
     file_len_hint: u64,
     budget_exhausted: bool,
+    /// The start and declared end of a top-level box cut short by the end
+    /// of the file.
+    truncated_box: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -264,6 +267,31 @@ pub(crate) fn parse_mp4_source(
             ),
             ..Default::default()
         });
+    }
+    report
+        .warnings
+        .extend(prepared.truncated_box.and_then(|(start, end)| {
+            super::truncation_warning(
+                crate::ExtentStructure::Mp4TopLevelBox,
+                Some(start),
+                end,
+                prepared.file_len_hint,
+            )
+        }));
+    if data_is_self_contained(&prepared.metadata) {
+        let last_chunk = ctx
+            .tracks
+            .iter()
+            .filter_map(last_chunk_extent)
+            .max_by_key(|&(_, end)| end);
+        report.warnings.extend(last_chunk.and_then(|(start, end)| {
+            super::truncation_warning(
+                crate::ExtentStructure::Mp4SampleTable,
+                Some(start),
+                end,
+                prepared.file_len_hint,
+            )
+        }));
     }
     // Tracks may share an id, and so a table: each table is summed once.
     let mut long_presentation_offsets = vec![None; ctx.tracks.len()];
@@ -532,33 +560,93 @@ fn prepare_mp4_metadata(
 ) -> Result<PreparedMp4, ProbeError> {
     let mut reader = file;
     let mut segments = Vec::new();
+    let mut truncated_box = None;
     let (metadata, file_len_hint, budget_exhausted) =
-        prepare_mp4_metadata_segments(&mut reader, &mut segments)?;
+        prepare_mp4_metadata_segments(&mut reader, &mut segments, &mut truncated_box)?;
     Ok(PreparedMp4 {
         metadata,
         segments,
         file_len_hint,
         budget_exhausted,
+        truncated_box,
     })
+}
+
+/// Top-level boxes a file may end in, so one cut short is read as a
+/// truncated file rather than as a malformed one.
+fn truncatable_top_level_box(name: &[u8; 4]) -> bool {
+    matches!(
+        name,
+        b"mdat"
+            | b"moof"
+            | b"mfra"
+            | b"free"
+            | b"skip"
+            | b"wide"
+            | b"uuid"
+            | b"meta"
+            | b"udta"
+            | b"sidx"
+            | b"ssix"
+            | b"styp"
+            | b"emsg"
+            | b"prft"
+    )
+}
+
+/// Whether every data reference in the movie says its samples are in this
+/// file. A track whose samples live in another file has chunk offsets into
+/// that file, so its sample table says nothing about this one's length.
+fn data_is_self_contained(metadata: &[u8]) -> bool {
+    let mut self_contained = true;
+    walk_mp4_boxes(
+        metadata,
+        MP4_BOX_MAX_DEPTH,
+        |header, payload, _| {
+            matches!(
+                &header.name,
+                b"moov" | b"trak" | b"mdia" | b"minf" | b"dinf"
+            )
+            .then_some(payload)
+        },
+        |header, payload, _| {
+            if &header.name != b"dref" {
+                return;
+            }
+            // Version and flags, then the entry count, then one box per
+            // entry whose flags carry the self-contained bit.
+            let mut entries_ok = payload.len() >= 8;
+            if let Some(entries) = payload.get(8..) {
+                for_each_mp4_box(entries, |_, entry| {
+                    entries_ok &= entry.get(3).is_some_and(|flags| flags & 1 != 0);
+                });
+            }
+            self_contained &= entries_ok;
+        },
+    );
+    self_contained
 }
 
 #[cfg(test)]
 fn prepare_mp4_metadata_from_reader<R: crate::source::MediaSource>(
     reader: &mut R,
 ) -> Result<(Vec<u8>, u64, bool), ProbeError> {
-    prepare_mp4_metadata_segments(reader, &mut Vec::new())
+    prepare_mp4_metadata_segments(reader, &mut Vec::new(), &mut None)
 }
 
 /// Copies the metadata top-level boxes, recording in `segments` where each
-/// starts in the copy and in the file.
+/// starts in the copy and in the file, and in `truncated` the start and
+/// declared end of a top-level box that runs past the end of the file.
 fn prepare_mp4_metadata_segments<R: crate::source::MediaSource>(
     reader: &mut R,
     segments: &mut Vec<covers::Segment>,
+    truncated: &mut Option<(u64, u64)>,
 ) -> Result<(Vec<u8>, u64, bool), ProbeError> {
     let mut output = Vec::new();
     let mut pos = 0_u64;
     let mut boxes_left = 128_usize;
     let mut budget_exhausted = false;
+    let mut saw_moov = false;
     let input_len = reader.seek(SeekFrom::End(0)).map_err(ProbeError::from)?;
     reader.seek(SeekFrom::Start(0)).map_err(ProbeError::from)?;
 
@@ -578,6 +666,7 @@ fn prepare_mp4_metadata_segments<R: crate::source::MediaSource>(
         pos = pos.saturating_add(header.header_size as u64);
         let keep = should_copy_top_level_box(&header.name);
 
+        saw_moov |= &header.name == b"moov";
         if header.size != 0 {
             let box_end = start.checked_add(header.size).ok_or_else(|| {
                 ProbeError::Malformed(format!(
@@ -585,6 +674,14 @@ fn prepare_mp4_metadata_segments<R: crate::source::MediaSource>(
                     fourcc_to_string(header.name)
                 ))
             })?;
+            // A known top-level box cut short after a complete movie header
+            // is a truncated file whose tracks are still readable. Anything
+            // else past the end, such as a stray header inside media data a
+            // 32-bit size wrapped into, stays a parse error.
+            if box_end > input_len && saw_moov && truncatable_top_level_box(&header.name) {
+                *truncated = Some((start, box_end));
+                break;
+            }
             if box_end > input_len {
                 return Err(ProbeError::Malformed(format!(
                     "MP4 box {} extends past end of input",
