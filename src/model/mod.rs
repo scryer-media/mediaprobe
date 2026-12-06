@@ -699,18 +699,25 @@ pub struct Chapter {
     pub end_seconds: Option<f64>,
 }
 
-/// A file attached to the container, such as a font.
+/// A file attached to the container: a Matroska attachment such as a font or
+/// cover, or an MP4/QuickTime cover picture (`covr`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Attachment {
-    /// The attachment's identifier within its file.
+    /// The attachment's identifier within its file: the Matroska FileUID, or
+    /// the cover's position among the file's MP4 cover pictures.
     pub id: String,
     /// The attached file's name; `None` when absent.
     pub name: Option<String>,
-    /// The attached file's media type; `None` when absent.
+    /// The attached file's media type; `None` when absent. For an MP4 cover
+    /// it comes from the item's data type, else from the picture's first
+    /// bytes.
     pub media_type: Option<String>,
     /// The attached file's size in bytes.
     pub size_bytes: u64,
+    /// Where the attached file's bytes start in the file; `None` when the
+    /// probe did not establish it.
+    pub data_offset: Option<u64>,
 }
 
 /// A closed-caption service carried inside a video stream.

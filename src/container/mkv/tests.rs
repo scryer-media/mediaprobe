@@ -1184,6 +1184,11 @@ fn mkv_inventory_io_is_independent_of_remux_size() {
         );
         assert_eq!(analysis.chapters[0].title.as_deref(), Some("Opening"));
         assert_eq!(analysis.attachments[0].name.as_deref(), Some("font.ttf"));
+        // The attachment's 16 data bytes end the file.
+        let file_len = source.head.len() as u64
+            + source.cluster_span * source.cluster_count
+            + source.tail.len() as u64;
+        assert_eq!(analysis.attachments[0].data_offset, Some(file_len - 16));
         assert!(analysis.report.budget_exhausted);
         assert!(
             analysis

@@ -6,6 +6,7 @@ use crate::warning;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 mod boxes;
 mod chapters;
+mod covers;
 mod moov;
 mod samples;
 mod tables;
@@ -46,6 +47,8 @@ const MP4_METADATA_OUTPUT_MAX_BYTES: usize = 512 * 1024 * 1024;
 #[derive(Debug)]
 struct PreparedMp4 {
     metadata: Vec<u8>,
+    /// Where each copied top-level box starts in `metadata` and in the file.
+    segments: Vec<covers::Segment>,
     file_len_hint: u64,
     budget_exhausted: bool,
 }
@@ -139,6 +142,8 @@ pub(crate) fn parse_mp4_source(
     profile: ProbeDepth,
 ) -> Result<RawContainer, ProbeError> {
     let mut prepared = prepare_mp4_metadata(source)?;
+    // Covers are located before the sanitizer moves bytes in the copy.
+    let (attachments, covers_truncated) = covers::covers(&prepared.metadata, &prepared.segments);
     sanitize_prepared_mp4_metadata(&mut prepared.metadata);
     let parsed_metadata = parse_mp4_metadata(&prepared.metadata);
     let metadata_by_track = parsed_metadata.tracks;
@@ -235,6 +240,18 @@ pub(crate) fn parse_mp4_source(
     report_fragment_budget(&mut report, fragment_result.budget_exhausted);
     if prepared.budget_exhausted {
         report_container_budget(&mut report);
+    }
+    if covers_truncated {
+        report.status = crate::ProbeStatus::Incomplete;
+        report.budget_exhausted = true;
+        report.warnings.push(crate::ProbeWarning {
+            code: warning::MP4_CONTAINER_SCAN_BUDGET.into(),
+            message: format!(
+                "MP4 cover inventory stops after {} pictures; the pictures past it are not reported",
+                covers::MAX_COVERS
+            ),
+            ..Default::default()
+        });
     }
     if tracks_truncated {
         report.status = crate::ProbeStatus::Incomplete;
@@ -371,6 +388,7 @@ pub(crate) fn parse_mp4_source(
             report,
             caption_services,
             chapters,
+            attachments,
             ..Default::default()
         },
         format_name,
@@ -513,17 +531,29 @@ fn prepare_mp4_metadata(
     file: &mut dyn crate::source::MediaSource,
 ) -> Result<PreparedMp4, ProbeError> {
     let mut reader = file;
+    let mut segments = Vec::new();
     let (metadata, file_len_hint, budget_exhausted) =
-        prepare_mp4_metadata_from_reader(&mut reader)?;
+        prepare_mp4_metadata_segments(&mut reader, &mut segments)?;
     Ok(PreparedMp4 {
         metadata,
+        segments,
         file_len_hint,
         budget_exhausted,
     })
 }
 
+#[cfg(test)]
 fn prepare_mp4_metadata_from_reader<R: crate::source::MediaSource>(
     reader: &mut R,
+) -> Result<(Vec<u8>, u64, bool), ProbeError> {
+    prepare_mp4_metadata_segments(reader, &mut Vec::new())
+}
+
+/// Copies the metadata top-level boxes, recording in `segments` where each
+/// starts in the copy and in the file.
+fn prepare_mp4_metadata_segments<R: crate::source::MediaSource>(
+    reader: &mut R,
+    segments: &mut Vec<covers::Segment>,
 ) -> Result<(Vec<u8>, u64, bool), ProbeError> {
     let mut output = Vec::new();
     let mut pos = 0_u64;
@@ -573,6 +603,7 @@ fn prepare_mp4_metadata_from_reader<R: crate::source::MediaSource>(
                 budget_exhausted = true;
                 break;
             }
+            segments.push((output.len(), start));
             if header.size == 0 {
                 output.extend_from_slice(&header_bytes);
                 read_zero_sized_top_level_box(reader, &mut output, &mut pos)?;

@@ -34,6 +34,10 @@ is a released version.
   that was never looked for.
 - `caption::CEA_608` and `caption::CEA_708` name the values of
   `CaptionService::standard`.
+- MP4/QuickTime cover pictures (`covr` items in `moov/udta/meta/ilst` or
+  `moov/meta/ilst`) are reported as `attachments`, at most 64, each with
+  its size, media type (JPEG, PNG or BMP) and position in the file.
+  `Attachment` gains `data_offset`, which Matroska attachments also fill.
 - `ANALYSIS_REVISION` is 4, so stored analyses from earlier versions are
   refreshed.
 
