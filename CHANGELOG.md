@@ -3,6 +3,16 @@
 All notable changes to this project are documented in this file. Each heading
 is a released version.
 
+## 0.2.2 - 2026-12-08
+
+- `probe_disc_folder` probes a disc stored as a folder of files (a `BDMV` or
+  `VIDEO_TS` tree) through a caller-supplied `DiscFolder`, which lists
+  directories (`DiscFolderEntry`) and reads files by offset. The result is
+  what `probe_disc` returns for an image of the same disc, with
+  `container_format` `disc_folder` and `filesystem` `folder`. Only the disc's
+  own directories are listed, names are matched in any letter case, and a
+  file is read only when a title needs it.
+
 ## 0.2.1 - 2026-12-06
 
 - A file shorter than its container declares raises a `container_truncated`

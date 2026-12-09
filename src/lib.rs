@@ -129,6 +129,8 @@ mod source;
 #[cfg(feature = "probe")]
 mod tags;
 
+#[cfg(feature = "probe")]
+pub use disc::{DiscFolder, DiscFolderEntry};
 pub use model::*;
 
 #[cfg(all(test, feature = "probe"))]
@@ -466,6 +468,26 @@ pub fn probe_disc(
     options: &ProbeOptions,
 ) -> Result<AnalysisDetails, ProbeError> {
     disc::analyze(path.as_ref(), selection, options)
+}
+
+/// Probes a disc stored as a folder of files (a `BDMV` or `VIDEO_TS` tree),
+/// read through `folder`, with the title `selection` names.
+///
+/// The result is what [`probe_disc`] returns for an image of the same disc,
+/// with `container_format` `disc_folder` and `filesystem` `folder`. Only the
+/// disc's own directories are listed, and a file is read only when a title
+/// needs it. Whether the folder changed during the probe is the caller's to
+/// check.
+///
+/// A folder that cannot be listed or read still returns a result, with the
+/// problem in its report.
+#[cfg(feature = "probe")]
+pub fn probe_disc_folder(
+    folder: &mut dyn DiscFolder,
+    selection: DiscSelection,
+    options: &ProbeOptions,
+) -> AnalysisDetails {
+    disc::analyze_folder(folder, selection, options)
 }
 
 #[cfg(feature = "probe")]

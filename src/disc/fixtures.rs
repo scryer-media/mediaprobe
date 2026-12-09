@@ -778,3 +778,256 @@ fn dvd_first_angle_and_unsupported_interleaving_are_distinct() {
     be16(&mut vts, 2062, 0);
     assert!(navigation::dvd_title(&vts, &reference).is_err());
 }
+
+/// A disc folder held in memory. Names are stored in lower case, as an
+/// extracted disc often is, and every call is recorded.
+struct MemoryFolder {
+    files: Vec<(String, Vec<u8>)>,
+    listed: Vec<String>,
+    read: std::collections::BTreeSet<String>,
+}
+
+impl MemoryFolder {
+    fn new(files: &[(&str, Vec<u8>)]) -> Self {
+        Self {
+            files: files
+                .iter()
+                .map(|(path, bytes)| (path.to_ascii_lowercase(), bytes.clone()))
+                .collect(),
+            listed: Vec::new(),
+            read: Default::default(),
+        }
+    }
+}
+
+impl super::DiscFolder for MemoryFolder {
+    fn list(&mut self, dir: &str) -> std::io::Result<Vec<super::DiscFolderEntry>> {
+        self.listed.push(dir.to_string());
+        let prefix = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
+        let mut entries = Vec::<super::DiscFolderEntry>::new();
+        for (path, bytes) in &self.files {
+            let Some(rest) = path.strip_prefix(&prefix) else {
+                continue;
+            };
+            let entry = match rest.split_once('/') {
+                Some((directory, _)) => super::DiscFolderEntry {
+                    name: directory.to_string(),
+                    len: None,
+                },
+                None => super::DiscFolderEntry {
+                    name: rest.to_string(),
+                    len: Some(bytes.len() as u64),
+                },
+            };
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        }
+        Ok(entries)
+    }
+
+    fn read_at(&mut self, file: &str, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.read.insert(file.to_string());
+        let bytes = &self
+            .files
+            .iter()
+            .find(|(path, _)| path == file)
+            .ok_or(std::io::ErrorKind::NotFound)?
+            .1;
+        let from = (offset as usize).min(bytes.len());
+        let count = buf.len().min(bytes.len() - from);
+        buf[..count].copy_from_slice(&bytes[from..from + count]);
+        Ok(count)
+    }
+}
+
+fn two_cut_disc() -> Vec<(&'static str, Vec<u8>)> {
+    let clip = video_clip();
+    let packets = (clip.len() / 192) as u32;
+    let mut joined = clip.clone();
+    joined.extend(clip.clone());
+    vec![
+        ("BDMV/index.bdmv", b"INDX0300".to_vec()),
+        ("BDMV/PLAYLIST/00001.MPLS", mpls(&[("00001", 0, 65_536)])),
+        (
+            "BDMV/PLAYLIST/00002.MPLS",
+            mpls(&[("00001", 0, 65_536), ("00001", 65_536, 131_072)]),
+        ),
+        (
+            "BDMV/CLIPINF/00001.CLPI",
+            authored_image::clpi(packets * 2, 131_072, &[(0, 0), (packets, 65_536)]),
+        ),
+        ("BDMV/CLIPINF/00009.CLPI", clip_information(packets)),
+        ("BDMV/STREAM/00001.M2TS", joined),
+        ("BDMV/STREAM/00009.M2TS", clip),
+        ("BDMV/BACKUP/PLAYLIST/00001.MPLS", vec![0; 64]),
+        ("CERTIFICATE/id.bdmv", vec![0; 64]),
+    ]
+}
+
+#[test]
+fn a_disc_folder_reads_as_its_image_does() {
+    let files = two_cut_disc();
+    let image = inspect(
+        &mut Cursor::new(iso(&files)),
+        Default::default(),
+        ProbeDepth::Full,
+    )
+    .unwrap();
+    let mut folder = MemoryFolder::new(&files);
+    let analysis = super::analyze_folder(&mut folder, Default::default(), &ProbeOptions::new());
+
+    assert_eq!(
+        analysis.report.status,
+        ProbeStatus::Complete,
+        "{:?}",
+        analysis.report
+    );
+    assert_eq!(analysis.container_format.as_deref(), Some("disc_folder"));
+    assert_eq!(analysis.streams, image.streams);
+    assert_eq!(analysis.duration_seconds, image.duration_seconds);
+    let (disc, image_disc) = (analysis.disc.unwrap(), image.disc.unwrap());
+    assert_eq!(disc.filesystem, "folder");
+    assert_eq!(disc.disc_type, "uhd_bluray");
+    assert_eq!(disc.selected_title_id.as_deref(), Some("00002"));
+    assert_eq!(disc.selected_title_id, image_disc.selected_title_id);
+    assert_eq!(disc.titles.len(), image_disc.titles.len());
+    for (title, image_title) in disc.titles.iter().zip(&image_disc.titles) {
+        assert_eq!(title.id, image_title.id);
+        assert_eq!(title.segments, image_title.segments);
+        assert_eq!(title.streams, image_title.streams);
+        assert_eq!(title.duration_seconds, image_title.duration_seconds);
+        assert_eq!(title.report.status, image_title.report.status);
+    }
+
+    // Each disc directory is listed once, and nothing else is listed.
+    assert_eq!(
+        folder.listed,
+        ["", "bdmv", "bdmv/playlist", "bdmv/clipinf", "bdmv/stream"]
+    );
+    // A clip no title plays is never read, nor is its clip information.
+    assert_eq!(
+        folder.read.iter().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "bdmv/clipinf/00001.clpi",
+            "bdmv/index.bdmv",
+            "bdmv/playlist/00001.mpls",
+            "bdmv/playlist/00002.mpls",
+            "bdmv/stream/00001.m2ts",
+        ]
+    );
+}
+
+#[test]
+fn a_saved_selection_names_the_folder_title() {
+    let mut folder = MemoryFolder::new(&two_cut_disc());
+    let analysis = super::analyze_folder(
+        &mut folder,
+        DiscSelection {
+            title_id: Some("00001".into()),
+            ..Default::default()
+        },
+        &ProbeOptions::new(),
+    );
+    let disc = analysis.disc.unwrap();
+    assert_eq!(disc.selected_title_id.as_deref(), Some("00001"));
+    assert!(!disc.automatic_selection);
+    assert_eq!(analysis.duration_seconds, Some(65_536.0 / 45_000.0));
+}
+
+#[test]
+fn a_folder_with_no_disc_layout_is_an_unknown_disc() {
+    let mut folder = MemoryFolder::new(&[("movie.mkv", vec![0; 16])]);
+    let analysis = super::analyze_folder(&mut folder, Default::default(), &ProbeOptions::new());
+    assert_eq!(folder.listed, [""]);
+    assert!(folder.read.is_empty());
+    assert_ne!(analysis.report.status, ProbeStatus::Complete);
+    assert!(analysis.disc.is_none_or(|disc| disc.titles.is_empty()));
+    assert!(analysis.streams.is_empty());
+}
+
+/// A folder whose answers cannot be trusted: listings that fail, lie about
+/// lengths, or carry path separators; reads that fail or over-report.
+struct HostileFolder {
+    inner: MemoryFolder,
+    fault: Fault,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Fault {
+    ListFails,
+    ReadFails,
+    ReadOverReports,
+    LengthsTooLong,
+    LengthsHuge,
+    SeparatorInName,
+    TooManyEntries,
+}
+
+impl super::DiscFolder for HostileFolder {
+    fn list(&mut self, dir: &str) -> std::io::Result<Vec<super::DiscFolderEntry>> {
+        let mut entries = self.inner.list(dir)?;
+        match self.fault {
+            Fault::ListFails if !dir.is_empty() => return Err(std::io::ErrorKind::Other.into()),
+            Fault::LengthsTooLong => {
+                for entry in &mut entries {
+                    entry.len = entry.len.map(|len| len + 4096);
+                }
+            }
+            Fault::LengthsHuge => {
+                for entry in &mut entries {
+                    entry.len = entry.len.map(|_| u64::MAX);
+                }
+            }
+            Fault::SeparatorInName => entries.push(super::DiscFolderEntry {
+                name: "../outside".into(),
+                len: Some(1),
+            }),
+            Fault::TooManyEntries if dir.ends_with("stream") => {
+                entries.extend((0..20_000).map(|n| super::DiscFolderEntry {
+                    name: format!("{n:05}.m2ts"),
+                    len: Some(192),
+                }));
+            }
+            _ => {}
+        }
+        Ok(entries)
+    }
+
+    fn read_at(&mut self, file: &str, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.fault {
+            Fault::ReadFails => Err(std::io::ErrorKind::Other.into()),
+            // Claims the whole buffer and fills none of it.
+            Fault::ReadOverReports => Ok(usize::MAX),
+            _ => self.inner.read_at(file, offset, buf),
+        }
+    }
+}
+
+#[test]
+fn an_untrustworthy_folder_is_reported_and_never_trusted() {
+    for fault in [
+        Fault::ListFails,
+        Fault::ReadFails,
+        Fault::ReadOverReports,
+        Fault::LengthsTooLong,
+        Fault::LengthsHuge,
+        Fault::SeparatorInName,
+        Fault::TooManyEntries,
+    ] {
+        let mut folder = HostileFolder {
+            inner: MemoryFolder::new(&two_cut_disc()),
+            fault,
+        };
+        let analysis = super::analyze_folder(&mut folder, Default::default(), &ProbeOptions::new());
+        assert_ne!(analysis.report.status, ProbeStatus::Complete, "{fault:?}");
+        assert!(
+            crate::test_facts::video_codec(&analysis).is_none(),
+            "{fault:?}"
+        );
+    }
+}

@@ -4,6 +4,7 @@ mod clip_info;
 mod cpi;
 #[cfg(test)]
 mod fixtures;
+mod folder;
 mod image;
 mod navigation;
 mod streams;
@@ -24,10 +25,13 @@ use crate::{
 
 use crate::source::{BoundedSource, Extent, ExtentSource, FileSource, MediaSource};
 use crate::{ProbeDepth, ProbeError, ProbeOptions};
+pub use folder::{DiscFolder, DiscFolderEntry};
 use image::{Image, ImageError, ImageFile};
 use navigation::warning;
 
 const NAVIGATION_BUDGET: u64 = 32 * 1024 * 1024;
+/// `container_format` of a disc read from a folder.
+const FOLDER_FORMAT: &str = "disc_folder";
 
 pub(crate) fn analyze(
     path: &Path,
@@ -63,6 +67,49 @@ pub(crate) fn analyze(
         return Err(ProbeError::SourceChanged);
     }
     Ok(details)
+}
+
+/// [`analyze`] for a disc stored as a folder of files.
+pub(crate) fn analyze_folder(
+    folder: &mut dyn DiscFolder,
+    selection: DiscSelection,
+    options: &ProbeOptions,
+) -> AnalysisDetails {
+    let started = Instant::now();
+    let mut bytes_read = 0;
+    let mut seeks = 0;
+    let mut exhausted = false;
+    let result = folder::open(folder).and_then(|(image, source)| {
+        let mut source = BoundedSource::new(
+            source,
+            options
+                .read_budget_bytes()
+                .unwrap_or(ProbeOptions::DISC_READ_BUDGET_BYTES),
+        )
+        .with_io_limit(options.io_limit().unwrap_or(ProbeOptions::DISC_IO_LIMIT));
+        let result = inspect_image(&mut source, image, selection, options.depth());
+        bytes_read = source.bytes_read;
+        seeks = source.seeks;
+        exhausted = source.exhausted;
+        result
+    });
+    let mut details = match result {
+        Ok(details) => details,
+        Err(error) => AnalysisDetails {
+            revision: ANALYSIS_REVISION,
+            container_format: Some(FOLDER_FORMAT.into()),
+            report: error_report(&error),
+            ..Default::default()
+        },
+    };
+    details.report.bytes_read = bytes_read;
+    details.report.seeks = seeks;
+    details.report.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    details.report.budget_exhausted |= exhausted;
+    if exhausted {
+        details.report.status = ProbeStatus::Incomplete;
+    }
+    details
 }
 
 pub(crate) fn diagnose_source(
@@ -105,6 +152,15 @@ fn inspect(
     profile: ProbeDepth,
 ) -> Result<AnalysisDetails, ImageError> {
     let image = image::open(source)?;
+    inspect_image(source, image, selection, profile)
+}
+
+fn inspect_image(
+    source: &mut dyn MediaSource,
+    image: Image,
+    selection: DiscSelection,
+    profile: ProbeDepth,
+) -> Result<AnalysisDetails, ImageError> {
     let bluray = image
         .files
         .keys()
@@ -547,7 +603,14 @@ fn inspect(
         }
     }
     let mut analysis = selected_analysis.unwrap_or_default();
-    analysis.container_format = Some("iso".into());
+    analysis.container_format = Some(
+        if disc.filesystem == "folder" {
+            FOLDER_FORMAT
+        } else {
+            "iso"
+        }
+        .into(),
+    );
     analysis.revision = ANALYSIS_REVISION;
     analysis.disc = Some(disc);
     analysis.report = report;

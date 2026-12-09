@@ -134,6 +134,60 @@ pub fn disc(data: &[u8]) {
     });
 }
 
+/// Paths a fuzzed disc folder is built from. The spellings vary in case, as
+/// extracted discs do.
+const FOLDER_PATHS: [&str; 16] = [
+    "BDMV/index.bdmv",
+    "BDMV/MovieObject.bdmv",
+    "BDMV/PLAYLIST/00000.mpls",
+    "BDMV/PLAYLIST/00001.mpls",
+    "bdmv/playlist/00002.MPLS",
+    "BDMV/CLIPINF/00000.clpi",
+    "BDMV/CLIPINF/00001.clpi",
+    "BDMV/STREAM/00000.m2ts",
+    "BDMV/STREAM/00001.m2ts",
+    "BDMV/STREAM/00002.M2TS",
+    "VIDEO_TS/VIDEO_TS.IFO",
+    "VIDEO_TS/VTS_01_0.IFO",
+    "VIDEO_TS/VTS_01_1.VOB",
+    "VIDEO_TS/VTS_01_2.VOB",
+    "video_ts/vts_02_0.ifo",
+    "video_ts/vts_02_1.vob",
+];
+
+/// Disc folders. The input is a run of records: one byte that picks a path
+/// (its high bits make the listing declare a length the file does not have),
+/// a little-endian `u16` length, and that many bytes of content.
+pub fn disc_folder(data: &[u8]) {
+    let mut files = Vec::<shim::FolderFile>::new();
+    let mut rest = data;
+    while let [pick, low, high, tail @ ..] = rest {
+        let length = usize::from(u16::from_le_bytes([*low, *high])).min(tail.len());
+        let (content, tail) = tail.split_at(length);
+        rest = tail;
+        let path = FOLDER_PATHS[usize::from(pick & 0x0f)];
+        if files.iter().any(|(existing, _, _)| existing == path) {
+            continue;
+        }
+        let declared = match pick >> 6 {
+            0 | 1 => length as u64,
+            2 => length as u64 + 2048 * u64::from(pick & 0x30),
+            _ => u64::MAX >> (pick & 0x30),
+        };
+        files.push((path.to_string(), declared, content.to_vec()));
+    }
+    let (analysis, taken) = shim::analyze_folder(&files);
+    // The disc budgets: 128 MiB across navigation and the selected title.
+    assert!(taken <= 128 * 1024 * 1024, "disc folder read {taken} bytes");
+    let read = analysis
+        .pointer("/report/bytes_read")
+        .and_then(Value::as_u64);
+    assert!(
+        read.unwrap_or(0) <= 128 * 1024 * 1024,
+        "disc folder reported {read:?} bytes"
+    );
+}
+
 /// SIMD and scalar paths agree: every dispatched scanner on the raw input
 /// against its scalar fallback. (Acceleration is chosen once per process
 /// from the environment, so a whole-probe comparison is a separate run with
