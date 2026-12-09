@@ -283,10 +283,9 @@ impl ClipInfo {
     }
 }
 
-fn stream(pid: u16, data: &[u8]) -> Result<StreamDetail> {
-    let mut fields = Fields { data, at: 0 };
-    let coding = fields.byte()?;
-    let (kind, codec) = match coding {
+/// The kind and codec a Blu-ray stream coding type names.
+pub(super) fn coding_type(coding: u8) -> Option<(StreamKind, &'static str)> {
+    Some(match coding {
         1 => (StreamKind::Video, "mpeg1video"),
         2 => (StreamKind::Video, "mpeg2video"),
         0x1b | 0x20 => (StreamKind::Video, "h264"),
@@ -301,8 +300,15 @@ fn stream(pid: u16, data: &[u8]) -> Result<StreamDetail> {
         0x90 => (StreamKind::Subtitle, "hdmv_pgs_subtitle"),
         0x91 => (StreamKind::Subtitle, "hdmv_interactive_graphics"),
         0x92 => (StreamKind::Subtitle, "hdmv_text_subtitle"),
-        _ => return Err(ImageError::Unsupported("unrecognized CLPI stream coding")),
-    };
+        _ => return None,
+    })
+}
+
+fn stream(pid: u16, data: &[u8]) -> Result<StreamDetail> {
+    let mut fields = Fields { data, at: 0 };
+    let coding = fields.byte()?;
+    let (kind, codec) =
+        coding_type(coding).ok_or(ImageError::Unsupported("unrecognized CLPI stream coding"))?;
     let mut stream = StreamDetail {
         kind,
         codec: Some(codec.into()),

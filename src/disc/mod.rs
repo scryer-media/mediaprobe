@@ -189,11 +189,13 @@ fn inspect_image(
         let mut stream_inventory_budget = 32_768_usize;
         let mut clip_inventory_budget = 32_768_usize;
         let mut clip_point_budget = 262_144_usize;
+        let mut table_stream_budget = 262_144_usize;
         if let Some(index) = image.files.get("BDMV/INDEX.BDMV") {
             let index = read_navigation(source, index, &mut navigation_budget)?;
             if index.get(..8) == Some(b"INDX0300") {
                 disc.disc_type = "uhd_bluray".into();
             }
+            disc.index = navigation::index(&index).ok();
         }
         for (path, file) in &image.files {
             if !path.starts_with("BDMV/PLAYLIST/") || !path.ends_with(".MPLS") {
@@ -215,6 +217,20 @@ fn inspect_image(
                 Ok(mut title) => {
                     segment_budget = segment_budget
                         .checked_sub(title.segments.len())
+                        .ok_or(ImageError::Budget)?;
+                    table_stream_budget = table_stream_budget
+                        .checked_sub(
+                            title
+                                .stream_tables
+                                .iter()
+                                .map(|table| {
+                                    table.video.len()
+                                        + table.audio.len()
+                                        + table.subtitles.len()
+                                        + table.menus.len()
+                                })
+                                .sum(),
+                        )
                         .ok_or(ImageError::Budget)?;
                     let mut files = Vec::new();
                     for segment in &title.segments {
