@@ -17,7 +17,7 @@ exclude = [
 ]
 
 [dependencies]
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 
 # The parser. Optional so that `default-features = false` leaves only the
 # data types, which need serde alone.
@@ -25,7 +25,7 @@ isolang = { version = "2.4.0", optional = true }
 mp4parse = { version = "0.17.0", optional = true }
 ogg = { version = "0.9.2", optional = true }
 riff = { version = "2.0.0", optional = true }
-serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order"], optional = true }
+serde_json = { version = "1.0.157", features = ["float_roundtrip", "preserve_order"], optional = true }
 thiserror = { version = "2.0.21", optional = true }
 
 [features]
@@ -43,7 +43,7 @@ fuzzing = ["probe"]
 [dev-dependencies]
 # The corpus harness under tests/: the expectations file is TOML, analyses
 # are compared as JSON.
-serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip", "preserve_order"] }
 toml = "1.2.1"
 # The H.264 and HEVC parameter set readers are checked against these
 # parsers.

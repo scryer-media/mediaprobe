@@ -12,6 +12,7 @@ is a released version.
   `container_format` `disc_folder` and `filesystem` `folder`. Only the disc's
   own directories are listed, names are matched in any letter case, and a
   file is read only when a title needs it.
+- Requires `serde_json` 1.0.157 and `serde` 1.0.230.
 
 ## 0.2.1 - 2026-12-06
 
