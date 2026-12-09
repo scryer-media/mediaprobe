@@ -886,6 +886,24 @@ pub struct DiscPlayItem {
     /// The index in [`DiscTitle::stream_tables`] of the item's stream table;
     /// `None` when the item has none.
     pub stream_table: Option<u32>,
+    /// The item's IN time, the playlist's raw value in 45 kHz ticks.
+    pub in_time_45k: u32,
+    /// The item's OUT time, the playlist's raw value in 45 kHz ticks.
+    pub out_time_45k: u32,
+    /// Where the item's bytes start in its clip file: whole 192-byte source
+    /// packets, from the last video access point at or before IN (or the
+    /// clock sequence's first packet); `None` when no range is established.
+    pub byte_offset: Option<u64>,
+    /// How many bytes the item plays, up to but not including the first video
+    /// access point at or after OUT (or the clock sequence's end); a multiple
+    /// of 192; `None` when no range is established.
+    pub byte_length: Option<u64>,
+    /// The index in the clip's [`DiscClip::programs`] of the program the byte
+    /// range starts in; `None` when no range is established.
+    pub program: Option<u32>,
+    /// Whether the byte range runs into a later program of the clip; `None`
+    /// when no range is established.
+    pub crosses_programs: Option<bool>,
 }
 
 /// A path a Blu-ray playlist plays beside its main clips.
@@ -923,6 +941,19 @@ pub struct DiscClipStream {
     /// The codec the coding type names; `None` for a coding type this crate
     /// does not recognize.
     pub codec: Option<String>,
+    /// The raw high nibble of the first attribute byte: the audio format
+    /// (channel layout) code, or the video format code; `None` for other
+    /// streams and for video coding types without an agreed layout.
+    pub format_code: Option<u8>,
+    /// The raw low nibble of that byte: the audio sampling rate code, or the
+    /// video frame rate code; `None` where `format_code` is `None`.
+    pub rate_code: Option<u8>,
+    /// Audio channels the format code names: `1` for mono, `2` for stereo;
+    /// `None` for multi-channel, combined and reserved codes.
+    pub channels: Option<u8>,
+    /// Audio sampling rate in hertz the rate code names; `None` for combined
+    /// and reserved codes.
+    pub sample_rate: Option<u32>,
 }
 
 /// The streams a Blu-ray clip declares from one source packet on.
@@ -948,6 +979,10 @@ pub struct DiscClip {
     pub path: String,
     /// The clip's programs, in packet order.
     pub programs: Vec<DiscClipProgram>,
+    /// Packet ids, at most 4096, in the order the first program map table
+    /// read from the earliest inspected play item's bytes lists them; empty
+    /// when no title playing the clip was inspected.
+    pub pmt_order: Vec<u16>,
 }
 
 /// What a Blu-ray index entry starts.

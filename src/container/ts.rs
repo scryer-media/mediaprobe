@@ -58,9 +58,21 @@ struct TsPacketLayout {
     sync_offset: usize,
 }
 
+#[cfg(test)]
 pub(crate) fn parse_ts_source(
     source: &mut dyn crate::source::MediaSource,
     profile: ProbeDepth,
+) -> Result<RawContainer, ProbeError> {
+    parse_ts_source_reporting(source, profile, &mut Vec::new())
+}
+
+/// [`parse_ts_source`], also reporting into `pmt_order` the packet ids the
+/// program map tables list, in their order, before any is classified or
+/// dropped, and at most [`ELEMENTARY_STREAM_LIMIT`] of them.
+pub(crate) fn parse_ts_source_reporting(
+    source: &mut dyn crate::source::MediaSource,
+    profile: ProbeDepth,
+    pmt_order: &mut Vec<u16>,
 ) -> Result<RawContainer, ProbeError> {
     // PAT/PMT and timestamp scans consume individual 188-byte packets. Coalesce
     // their reads before reaching a file or disc extent on network storage. A
@@ -76,6 +88,13 @@ pub(crate) fn parse_ts_source(
 
     let layout = detect_ts_packet_layout(&mut file, file_size)?;
     let mut es_entries = parse_program_map(&mut file, layout)?;
+    pmt_order.clear();
+    pmt_order.extend(
+        es_entries
+            .iter()
+            .take(ELEMENTARY_STREAM_LIMIT)
+            .map(|entry| entry.pid),
+    );
     let inventory_truncated = es_entries.len() > ELEMENTARY_STREAM_LIMIT;
     es_entries.truncate(ELEMENTARY_STREAM_LIMIT);
     let mut report = crate::ProbeReport::default();

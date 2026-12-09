@@ -19,6 +19,20 @@ is a released version.
   playlist itself still reads.
 - `DiscSegment::sequence_id` is documented as the play item's system time
   clock id on Blu-ray.
+- `DiscPlayItem` reports each Blu-ray play item's raw IN and OUT times in
+  45 kHz ticks (`in_time_45k`, `out_time_45k`) and, where the clip
+  information establishes it, the bytes of the clip it plays
+  (`byte_offset`, `byte_length`, whole 192-byte source packets from access
+  point to access point), the clip program they start in (`program`) and
+  whether they run into a later one (`crosses_programs`). Where no range is
+  established these are `None`.
+- `DiscClipStream` reports the raw format and rate codes of audio and of
+  MPEG-1, MPEG-2, H.264 and VC-1 video (`format_code`, `rate_code`), and
+  for audio the channels and sampling rate those codes name (`channels`,
+  `sample_rate`).
+- `DiscClip::pmt_order` lists the packet ids in the order the clip's
+  program map table lists them, read from the bytes title inspection
+  already reads. It is empty for a clip no inspected title plays.
 
 ## 0.2.4 - 2026-12-09
 

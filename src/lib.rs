@@ -531,6 +531,18 @@ pub(crate) fn probe_bounded(
     extension: &str,
     options: &ProbeOptions,
 ) -> Result<AnalysisDetails, ProbeError> {
+    probe_bounded_reporting(input, extension, options, &mut Vec::new())
+}
+
+/// [`probe_bounded`], also reporting into `pmt_order` the packet ids of a
+/// transport stream's first program map table, in its order.
+#[cfg(feature = "probe")]
+pub(crate) fn probe_bounded_reporting(
+    input: &mut dyn source::MediaSource,
+    extension: &str,
+    options: &ProbeOptions,
+    pmt_order: &mut Vec<u16>,
+) -> Result<AnalysisDetails, ProbeError> {
     let started = std::time::Instant::now();
     let ext = extension.to_ascii_lowercase();
     let mut source = source::BoundedSource::new(
@@ -558,7 +570,7 @@ pub(crate) fn probe_bounded(
         }
         Some(ContainerFormat::Mp4) => mp4::parse_mp4_source(&mut source, &ext, depth),
         Some(ContainerFormat::Avi) => avi::parse_avi_source(&mut source, depth),
-        Some(ContainerFormat::Ts) => ts::parse_ts_source(&mut source, depth),
+        Some(ContainerFormat::Ts) => ts::parse_ts_source_reporting(&mut source, depth, pmt_order),
         Some(ContainerFormat::Asf) => asf::parse_asf_source(&mut source),
         Some(ContainerFormat::Ogg) => ogg::parse_ogg_source(&mut source),
         Some(ContainerFormat::Flv) => flv::parse_flv_source(&mut source),

@@ -182,6 +182,8 @@ fn inspect_image(
     };
     let mut navigation_budget = NAVIGATION_BUDGET;
     let mut title_files: BTreeMap<String, Vec<(String, ImageFile)>> = BTreeMap::new();
+    // Each Blu-ray probe key's clip and the source packet its bytes start at.
+    let mut key_clips: BTreeMap<String, (String, u32)> = BTreeMap::new();
     if bluray {
         let mut clip_information =
             BTreeMap::<String, std::result::Result<clip_info::ClipInfo, ProbeReport>>::new();
@@ -243,10 +245,11 @@ fn inspect_image(
                         .checked_sub(title.extension_data.len())
                         .ok_or(ImageError::Budget)?;
                     let mut files = Vec::new();
-                    for segment in &title.segments {
+                    for (index, segment) in title.segments.iter().enumerate() {
                         if let Some(file) = image.files.get(&segment.path) {
                             let mut referenced = file.clone();
                             let mut cache_key = segment.path.clone();
+                            let mut start_packet = 0;
                             let info_path = segment
                                 .path
                                 .replace("BDMV/STREAM/", "BDMV/CLIPINF/")
@@ -273,6 +276,19 @@ fn inspect_image(
                                     {
                                         (|| {
                                             let range = info.packet_range(segment)?;
+                                            // The range stays within the clip,
+                                            // which fits the file (checked above).
+                                            if let Some(item) = title.play_items.get_mut(index)
+                                                && let Some((program, crosses)) =
+                                                    info.programs_in(&range)
+                                            {
+                                                item.byte_offset =
+                                                    Some(u64::from(range.start) * 192);
+                                                item.byte_length =
+                                                    Some(u64::from(range.end - range.start) * 192);
+                                                item.program = Some(program);
+                                                item.crosses_programs = Some(crosses);
+                                            }
                                             let streams = info.streams_in(&range)?;
                                             let length = u64::from(range.end - range.start) * 192;
                                             referenced = ImageFile {
@@ -287,6 +303,7 @@ fn inspect_image(
                                                 "{}#{}-{}",
                                                 segment.path, range.start, range.end
                                             );
+                                            start_packet = range.start;
                                             Ok(streams)
                                         })()
                                         .map_err(|error| error_report(&error))
@@ -330,6 +347,9 @@ fn inspect_image(
                                     "CLPI is missing; the selected clock sequence and trim coverage could not be verified",
                                 );
                             }
+                            key_clips
+                                .entry(cache_key.clone())
+                                .or_insert_with(|| (segment.path.clone(), start_packet));
                             files.push((cache_key, referenced));
                         } else {
                             title.report.status = ProbeStatus::Malformed;
@@ -363,6 +383,8 @@ fn inspect_image(
                         .replace("BDMV/CLIPINF/", "BDMV/STREAM/")
                         .replace(".CLPI", ".M2TS"),
                     programs: info.as_ref().ok()?.declared_programs(),
+                    // Filled once the titles' clips are inspected.
+                    pmt_order: Vec::new(),
                 })
             })
             .collect();
@@ -431,6 +453,7 @@ fn inspect_image(
     }
     let mut cache: BTreeMap<String, AnalysisDetails> = BTreeMap::new();
     let mut failed_clips: BTreeMap<String, (ProbeStatus, String)> = BTreeMap::new();
+    let mut pmt_orders: BTreeMap<String, (u32, Vec<u16>)> = BTreeMap::new();
     let mut selected_analysis = None;
     let mut resolved_title_id = None;
     let mapped = mapped_titles(&disc);
@@ -493,6 +516,7 @@ fn inspect_image(
                     );
                     break;
                 }
+                let mut pmt_order = Vec::new();
                 let probe = (|| {
                     let mut clip = ExtentSource::new(source, file.extents.clone())?;
                     if encrypted(&mut clip, bluray)? {
@@ -500,16 +524,26 @@ fn inspect_image(
                     }
                     clip.seek(SeekFrom::Start(0))?;
                     // Clips keep the file budgets, whatever the disc's are.
-                    crate::probe_bounded(
+                    crate::probe_bounded_reporting(
                         &mut clip,
                         if bluray { "m2ts" } else { "vob" },
                         &ProbeOptions::new().with_depth(profile),
+                        &mut pmt_order,
                     )
                     .map(|details| ClipProbe::Analyzed(Box::new(details)))
                 })();
                 let failure = match probe {
                     Ok(ClipProbe::Analyzed(details)) => {
                         cache.insert(key.clone(), *details);
+                        // Keep the table read nearest the clip's start.
+                        if let Some((path, start)) = key_clips.get(key)
+                            && !pmt_order.is_empty()
+                            && pmt_orders
+                                .get(path)
+                                .is_none_or(|(earliest, _)| start < earliest)
+                        {
+                            pmt_orders.insert(path.clone(), (*start, pmt_order));
+                        }
                         None
                     }
                     Ok(ClipProbe::Encrypted) => Some((
@@ -618,6 +652,11 @@ fn inspect_image(
     }
     if disc.automatic_selection {
         disc.selected_title_id = resolved_title_id;
+    }
+    for clip in &mut disc.clips {
+        if let Some((_, order)) = pmt_orders.remove(&clip.path) {
+            clip.pmt_order = order;
+        }
     }
     if let Some(selected) = &selected_analysis {
         report = selected.report.clone();

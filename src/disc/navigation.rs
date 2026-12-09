@@ -144,6 +144,9 @@ pub(super) fn playlist(data: &[u8], id: String) -> Result<DiscTitle> {
         title.play_items.push(DiscPlayItem {
             connection_condition: item[10] & 0x0f,
             stream_table,
+            in_time_45k: input,
+            out_time_45k: output,
+            ..Default::default()
         });
         starts.push(duration);
         duration += f64::from(output - input) / 45_000.0;
@@ -1133,6 +1136,8 @@ mod tests {
             .map(|(connection_condition, stream_table)| DiscPlayItem {
                 connection_condition,
                 stream_table,
+                out_time_45k: 45_000,
+                ..Default::default()
             })
         );
         assert_eq!(title.play_items.len(), title.segments.len());
@@ -1457,6 +1462,47 @@ mod tests {
                 .collect::<Vec<_>>(),
             [Some(0), Some(7)]
         );
+    }
+
+    #[test]
+    fn a_play_item_reports_its_raw_in_and_out_ticks() {
+        let mut first = item("00001", 1, &[]);
+        let mut second = item("00002", 1, &[]);
+        // IN and OUT follow the clock id; the second pair is the largest a
+        // playlist can hold.
+        first[2 + 12..2 + 16].copy_from_slice(&27_000_u32.to_be_bytes());
+        first[2 + 16..2 + 20].copy_from_slice(&135_001_u32.to_be_bytes());
+        second[2 + 12..2 + 16].copy_from_slice(&(u32::MAX - 1).to_be_bytes());
+        second[2 + 16..2 + 20].copy_from_slice(&u32::MAX.to_be_bytes());
+        let title = playlist(&mpls(&[first, second], &[]), "1".into()).unwrap();
+        assert_eq!(
+            title
+                .play_items
+                .iter()
+                .map(|item| (item.in_time_45k, item.out_time_45k))
+                .collect::<Vec<_>>(),
+            [(27_000, 135_001), (u32::MAX - 1, u32::MAX)]
+        );
+        // Navigation alone establishes no byte range.
+        assert!(
+            title
+                .play_items
+                .iter()
+                .all(|item| item.byte_offset.is_none()
+                    && item.byte_length.is_none()
+                    && item.program.is_none()
+                    && item.crosses_programs.is_none())
+        );
+
+        // A truncated item, or one whose OUT is not after its IN, fails the
+        // playlist rather than reporting a guess.
+        let mut short = item("00001", 1, &[]);
+        short.truncate(2 + 18);
+        short[..2].copy_from_slice(&18_u16.to_be_bytes());
+        assert!(playlist(&mpls(&[short], &[]), "1".into()).is_err());
+        let mut reversed = item("00001", 1, &[]);
+        reversed[2 + 12..2 + 16].copy_from_slice(&45_000_u32.to_be_bytes());
+        assert!(playlist(&mpls(&[reversed], &[]), "1".into()).is_err());
     }
 
     fn index_bytes(entries: &[[u8; 12]], count: u16) -> Vec<u8> {
