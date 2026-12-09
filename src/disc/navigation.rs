@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    Chapter, DiscIndex, DiscIndexEntry, DiscMovieObject, DiscPlayItem, DiscSegment,
-    DiscStreamTable, DiscSubpath, DiscTableStream, DiscTitle, ProbeReport, ProbeStatus,
-    ProbeWarning, StreamKind,
+    Chapter, DiscExtensionEntry, DiscIndex, DiscIndexEntry, DiscMovieObject, DiscPlayItem,
+    DiscSegment, DiscStreamTable, DiscSubpath, DiscTableStream, DiscTitle, ProbeReport,
+    ProbeStatus, ProbeWarning, StreamKind,
 };
 
 use super::image::ImageError;
@@ -198,7 +198,54 @@ pub(super) fn playlist(data: &[u8], id: String) -> Result<DiscTitle> {
             );
         }
     }
+    title.extension_data = extension_data(data)?;
     Ok(title)
+}
+
+/// The entries a playlist's ExtensionData block lists, by identifier.
+///
+/// The header's third address points at the block: its length, a data
+/// address, three padding bytes and an entry count, then twelve bytes per
+/// entry: two identifiers, where the entry's data starts counted from the
+/// block's length field, and how long it is. An address of zero, or a
+/// header too short to hold one, is no block; an empty block lists nothing.
+/// What an entry holds is not read, so an unknown identifier is listed like
+/// any other. A block, entry table or entry that runs past its bounds is
+/// malformed.
+fn extension_data(data: &[u8]) -> Result<Vec<DiscExtensionEntry>> {
+    let Some(address) = data.get(16..20) else {
+        return Ok(Vec::new());
+    };
+    let at = u32be(address, 0)? as usize;
+    if at == 0 {
+        return Ok(Vec::new());
+    }
+    let block = section(data, at)?;
+    if block.is_empty() {
+        return Ok(Vec::new());
+    }
+    let count = usize::from(bounded(block, 7, 1)?[0]);
+    let table = bounded(block, 8, count * 12)?;
+    let mut entries = Vec::with_capacity(count);
+    for entry in table.as_chunks::<12>().0 {
+        let start = u32be(entry, 4)? as usize;
+        let length = u32be(entry, 8)? as usize;
+        // The entry's data lies inside the block, whose offsets count the
+        // four-byte length field.
+        if start
+            .checked_add(length)
+            .is_none_or(|end| end > 4 + block.len())
+        {
+            return Err(ImageError::Malformed(
+                "Blu-ray extension entry outside its block",
+            ));
+        }
+        entries.push(DiscExtensionEntry {
+            id1: u16be(entry, 0)?,
+            id2: u16be(entry, 2)?,
+        });
+    }
+    Ok(entries)
 }
 
 /// The stream table of a play item, which starts at `at`; `None` when the
@@ -1232,6 +1279,189 @@ mod tests {
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         let crowded: Vec<Vec<u8>> = (0..17).map(|_| subpath(5, &[sub_item(&many)])).collect();
         assert!(playlist(&mpls(&items, &crowded), "1".into()).is_err());
+    }
+
+    /// An ExtensionData block: its length, the data address and padding,
+    /// the count, the entries `(id1, id2, start, length)` and then `data`.
+    fn extension_block(count: u8, entries: &[(u16, u16, u32, u32)], data: &[u8]) -> Vec<u8> {
+        let mut block = vec![0; 7];
+        block.push(count);
+        for (id1, id2, start, length) in entries {
+            block.extend_from_slice(&id1.to_be_bytes());
+            block.extend_from_slice(&id2.to_be_bytes());
+            block.extend_from_slice(&start.to_be_bytes());
+            block.extend_from_slice(&length.to_be_bytes());
+        }
+        block.extend_from_slice(data);
+        let mut bytes = (block.len() as u32).to_be_bytes().to_vec();
+        bytes.extend(block);
+        bytes
+    }
+    /// `playlist` with `block` appended and named by the header.
+    fn with_extension(mut playlist: Vec<u8>, block: &[u8]) -> Vec<u8> {
+        let at = playlist.len() as u32;
+        playlist[16..20].copy_from_slice(&at.to_be_bytes());
+        playlist.extend_from_slice(block);
+        playlist
+    }
+    /// A block listing `ids`, each with four bytes of data after the table.
+    fn listing(ids: &[(u16, u16)]) -> Vec<u8> {
+        let table_end = 4 + 8 + 12 * ids.len() as u32;
+        let entries: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, (id1, id2))| (*id1, *id2, table_end + 4 * index as u32, 4))
+            .collect();
+        extension_block(ids.len() as u8, &entries, &vec![0xee; 4 * ids.len()])
+    }
+    fn plain() -> Vec<u8> {
+        mpls(&[item("00001", 1, &[])], &[])
+    }
+    fn extension_ids(bytes: &[u8]) -> Result<Vec<(u16, u16)>> {
+        playlist(bytes, "1".into()).map(|title| {
+            title
+                .extension_data
+                .iter()
+                .map(|entry| (entry.id1, entry.id2))
+                .collect()
+        })
+    }
+
+    #[test]
+    fn a_playlist_lists_its_extension_entries_known_or_not() {
+        assert_eq!(extension_ids(&plain()).unwrap(), []);
+        // Picture-in-picture, a stream table, subpaths, static metadata and
+        // identifiers no reference names, in the block's order with repeats.
+        let ids = [
+            (1, 1),
+            (2, 1),
+            (2, 2),
+            (3, 5),
+            (0xffff, 0x1234),
+            (0, 0),
+            (2, 1),
+        ];
+        assert_eq!(
+            extension_ids(&with_extension(plain(), &listing(&ids))).unwrap(),
+            ids
+        );
+        // An empty block, and a block that lists nothing.
+        assert_eq!(
+            extension_ids(&with_extension(plain(), &0_u32.to_be_bytes())).unwrap(),
+            []
+        );
+        assert_eq!(
+            extension_ids(&with_extension(plain(), &listing(&[]))).unwrap(),
+            []
+        );
+        // Entries without data, at the block's start or its very end.
+        let block = extension_block(2, &[(1, 1, 0, 0), (2, 2, 4 + 8 + 24, 0)], &[]);
+        assert_eq!(block.len(), 4 + 8 + 24);
+        assert_eq!(
+            extension_ids(&with_extension(plain(), &block)).unwrap(),
+            [(1, 1), (2, 2)]
+        );
+        // The most a count byte can declare.
+        let many: Vec<(u16, u16)> = (0..255).map(|id| (id, id + 1)).collect();
+        assert_eq!(
+            extension_ids(&with_extension(plain(), &listing(&many))).unwrap(),
+            many
+        );
+        // A header too short to hold the address names no block.
+        assert_eq!(extension_data(&plain()[..19]).unwrap(), []);
+        assert_eq!(extension_data(b"MPLS0200").unwrap(), []);
+    }
+
+    #[test]
+    fn an_extension_block_that_overruns_its_bounds_is_malformed() {
+        let block = listing(&[(1, 1), (3, 5)]);
+        let whole = with_extension(plain(), &block);
+        assert!(extension_ids(&whole).is_ok());
+        let start = plain().len();
+        // The file cut anywhere inside the block.
+        for cut in start..whole.len() {
+            assert!(
+                matches!(extension_ids(&whole[..cut]), Err(ImageError::Malformed(_))),
+                "cut at {cut}"
+            );
+        }
+        // The block cut anywhere while its length still matches it: the
+        // count, the entry table or an entry's data no longer fit.
+        for length in 1..block.len() - 4 {
+            let mut cut = block[..4 + length].to_vec();
+            cut[..4].copy_from_slice(&(length as u32).to_be_bytes());
+            assert!(
+                matches!(
+                    extension_ids(&with_extension(plain(), &cut)),
+                    Err(ImageError::Malformed(_))
+                ),
+                "block of {length} bytes"
+            );
+        }
+        for (name, broken) in [
+            (
+                "more entries than the table holds",
+                extension_block(255, &[(1, 1, 0, 0)], &[]),
+            ),
+            (
+                "data past the block",
+                // The block is 24 bytes with its length field.
+                extension_block(1, &[(1, 1, 24, 1)], &[]),
+            ),
+            (
+                "data at the largest start",
+                extension_block(1, &[(1, 1, u32::MAX, 0)], &[]),
+            ),
+            (
+                "data of the largest length",
+                extension_block(1, &[(1, 1, 20, u32::MAX)], &[]),
+            ),
+            (
+                "the largest start and length",
+                extension_block(1, &[(1, 1, u32::MAX, u32::MAX)], &[]),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    extension_ids(&with_extension(plain(), &broken)),
+                    Err(ImageError::Malformed(_))
+                ),
+                "{name}"
+            );
+        }
+        // An address past the end of the file.
+        let mut beyond = plain();
+        beyond[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(matches!(
+            extension_ids(&beyond),
+            Err(ImageError::Malformed(_))
+        ));
+        // A block whose length runs past the file.
+        let mut long = block.clone();
+        long[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(matches!(
+            extension_ids(&with_extension(plain(), &long)),
+            Err(ImageError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn a_play_item_reports_its_clock_sequence() {
+        let mut first = item("00001", 1, &[]);
+        let mut second = item("00002", 1, &[]);
+        // The clock id follows the two length bytes, the clip name and the
+        // flags.
+        first[2 + 11] = 0;
+        second[2 + 11] = 7;
+        let title = playlist(&mpls(&[first, second], &[]), "1".into()).unwrap();
+        assert_eq!(
+            title
+                .segments
+                .iter()
+                .map(|segment| segment.sequence_id)
+                .collect::<Vec<_>>(),
+            [Some(0), Some(7)]
+        );
     }
 
     fn index_bytes(entries: &[[u8; 12]], count: u16) -> Vec<u8> {

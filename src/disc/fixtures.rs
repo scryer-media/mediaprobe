@@ -1121,3 +1121,115 @@ fn an_untrustworthy_folder_is_reported_and_never_trusted() {
         );
     }
 }
+
+/// `playlist` with an ExtensionData block appended that lists `ids`, each
+/// entry without data.
+fn with_extension_ids(mut playlist: Vec<u8>, ids: &[(u16, u16)]) -> Vec<u8> {
+    let at = playlist.len() as u32;
+    playlist[16..20].copy_from_slice(&at.to_be_bytes());
+    let mut block = vec![0; 7];
+    block.push(ids.len() as u8);
+    for (id1, id2) in ids {
+        block.extend_from_slice(&id1.to_be_bytes());
+        block.extend_from_slice(&id2.to_be_bytes());
+        block.extend_from_slice(&[0; 8]);
+    }
+    playlist.extend_from_slice(&(block.len() as u32).to_be_bytes());
+    playlist.extend(block);
+    playlist
+}
+
+#[test]
+fn a_disc_reports_each_played_clips_streams_and_each_playlists_extensions() {
+    let mut files = two_cut_disc();
+    files[2].1 = with_extension_ids(files[2].1.clone(), &[(1, 1), (2, 1), (0x7777, 9)]);
+    let image = inspect(
+        &mut Cursor::new(iso(&files)),
+        Default::default(),
+        ProbeDepth::Full,
+    )
+    .unwrap()
+    .disc
+    .unwrap();
+    let mut folder = MemoryFolder::new(&files);
+    let folder_disc = super::analyze_folder(&mut folder, Default::default(), &ProbeOptions::new())
+        .disc
+        .unwrap();
+    for disc in [&image, &folder_disc] {
+        // Clip 00009 is on the disc but no title plays it.
+        assert_eq!(
+            disc.clips,
+            [crate::DiscClip {
+                path: "BDMV/STREAM/00001.M2TS".into(),
+                programs: vec![crate::DiscClipProgram {
+                    start_packet: 0,
+                    streams: vec![
+                        crate::DiscClipStream {
+                            pid: 0x1011,
+                            coding_type: 0x1b,
+                            codec: Some("h264".into()),
+                        },
+                        crate::DiscClipStream {
+                            pid: 0x1100,
+                            coding_type: 3,
+                            codec: Some("mp2".into()),
+                        },
+                    ],
+                }],
+            }]
+        );
+        // Every segment of every title finds its clip.
+        for title in &disc.titles {
+            for segment in &title.segments {
+                assert!(disc.clips.iter().any(|clip| clip.path == segment.path));
+            }
+        }
+        let extensions = |id: &str| {
+            disc.titles
+                .iter()
+                .find(|title| title.id == id)
+                .unwrap()
+                .extension_data
+                .iter()
+                .map(|entry| (entry.id1, entry.id2))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(extensions("00001"), []);
+        assert_eq!(extensions("00002"), [(1, 1), (2, 1), (0x7777, 9)]);
+        assert_eq!(disc.selected_title_id.as_deref(), Some("00002"));
+    }
+    assert_eq!(image.clips, folder_disc.clips);
+
+    // Clip information that cannot be read leaves its clip unlisted.
+    files[3].1.truncate(60);
+    let mut folder = MemoryFolder::new(&files);
+    let disc = super::analyze_folder(&mut folder, Default::default(), &ProbeOptions::new())
+        .disc
+        .unwrap();
+    assert!(disc.clips.is_empty());
+    assert_eq!(disc.titles.len(), 2);
+}
+
+#[test]
+fn extension_entries_past_the_disc_budget_stop_the_read() {
+    let ids: Vec<(u16, u16)> = (0..255).map(|id| (id, id)).collect();
+    let playlist = with_extension_ids(mpls(&[("00001", 0, 45_000)]), &ids);
+    let names: Vec<String> = (0..258)
+        .map(|index| format!("BDMV/PLAYLIST/{index:05}.MPLS"))
+        .collect();
+    let read = |count: usize| {
+        let files: Vec<(&str, Vec<u8>)> = names[..count]
+            .iter()
+            .map(|name| (name.as_str(), playlist.clone()))
+            .collect();
+        let mut folder = MemoryFolder::new(&files);
+        super::analyze_folder(&mut folder, Default::default(), &ProbeOptions::new())
+    };
+    // 257 playlists of 255 entries stay within 65,536; 258 do not.
+    let within = read(257);
+    assert!(!within.report.budget_exhausted, "{:?}", within.report);
+    assert_eq!(within.disc.unwrap().titles[0].extension_data.len(), 255);
+    let over = read(258);
+    assert!(over.report.budget_exhausted);
+    assert_eq!(over.report.status, ProbeStatus::Incomplete);
+}

@@ -190,6 +190,7 @@ fn inspect_image(
         let mut clip_inventory_budget = 32_768_usize;
         let mut clip_point_budget = 262_144_usize;
         let mut table_stream_budget = 262_144_usize;
+        let mut extension_entry_budget = 65_536_usize;
         if let Some(index) = image.files.get("BDMV/INDEX.BDMV") {
             let index = read_navigation(source, index, &mut navigation_budget)?;
             if index.get(..8) == Some(b"INDX0300") {
@@ -237,6 +238,9 @@ fn inspect_image(
                                 })
                                 .sum(),
                         )
+                        .ok_or(ImageError::Budget)?;
+                    extension_entry_budget = extension_entry_budget
+                        .checked_sub(title.extension_data.len())
                         .ok_or(ImageError::Budget)?;
                     let mut files = Vec::new();
                     for segment in &title.segments {
@@ -349,6 +353,19 @@ fn inspect_image(
                 }),
             }
         }
+        // Each clip information file was read once above, and its streams
+        // already counted against the clip inventory budget.
+        disc.clips = clip_information
+            .iter()
+            .filter_map(|(info_path, info)| {
+                Some(crate::DiscClip {
+                    path: info_path
+                        .replace("BDMV/CLIPINF/", "BDMV/STREAM/")
+                        .replace(".CLPI", ".M2TS"),
+                    programs: info.as_ref().ok()?.declared_programs(),
+                })
+            })
+            .collect();
     } else if dvd {
         let vmg = read_navigation(
             source,

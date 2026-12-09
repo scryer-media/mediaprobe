@@ -3,6 +3,22 @@
 All notable changes to this project are documented in this file. Each heading
 is a released version.
 
+## 0.2.5 - 2026-12-09
+
+- `DiscMetadata::clips` (`DiscClip`, `DiscClipProgram`, `DiscClipStream`)
+  reports, once per disc, the streams each Blu-ray clip a title plays
+  declares in its clip information: for each program, the source packet it
+  starts at and each stream's packet id, coding type and codec. A clip is
+  found by its path, which equals `DiscSegment::path`. A clip that is
+  missing, or whose clip information is missing or cannot be read, is not
+  listed.
+- `DiscTitle::extension_data` (`DiscExtensionEntry`) lists the `id1` and
+  `id2` of each entry in a Blu-ray playlist's extension data, known or not.
+  What an entry holds is not read. A playlist whose extension data runs past
+  its bounds is malformed.
+- `DiscSegment::sequence_id` is documented as the play item's system time
+  clock id on Blu-ray.
+
 ## 0.2.4 - 2026-12-09
 
 - `DiscMetadata::movie_objects` (`DiscMovieObject`) reports what each object

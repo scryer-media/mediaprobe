@@ -17,6 +17,25 @@ impl ClipInfo {
             .map(|program| program.streams.len())
             .sum()
     }
+    /// The programs as the disc reports them: each one's start and the
+    /// packet id and coding type of each stream it declares.
+    pub(super) fn declared_programs(&self) -> Vec<crate::DiscClipProgram> {
+        self.programs
+            .iter()
+            .map(|program| crate::DiscClipProgram {
+                start_packet: program.start_packet,
+                streams: program
+                    .codings
+                    .iter()
+                    .map(|&(pid, coding)| crate::DiscClipStream {
+                        pid,
+                        coding_type: coding,
+                        codec: coding_type(coding).map(|(_, codec)| codec.into()),
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
     pub(super) fn point_count(&self) -> usize {
         self.entry_maps
             .iter()
@@ -35,6 +54,8 @@ struct Sequence {
 struct Program {
     start_packet: u32,
     streams: Vec<StreamDetail>,
+    /// Each stream's packet id and coding type, in declaration order.
+    codings: Vec<(u16, u8)>,
 }
 
 struct Fields<'a> {
@@ -162,6 +183,7 @@ pub(super) fn parse(data: &[u8]) -> Result<ClipInfo> {
             return Err(ImageError::Malformed("invalid CLPI program sequence"));
         }
         let mut streams = Vec::new();
+        let mut codings = Vec::new();
         for _ in 0..count {
             let pid = inventory.word()?;
             let length = inventory.byte()? as usize;
@@ -174,6 +196,9 @@ pub(super) fn parse(data: &[u8]) -> Result<ClipInfo> {
                 return Err(ImageError::Malformed("invalid CLPI stream PID"));
             }
             streams.push(stream(pid, attributes)?);
+            if let Some(coding) = attributes.first() {
+                codings.push((pid, *coding));
+            }
             stream_count += 1;
             if stream_count > 4096 {
                 return Err(ImageError::Budget);
@@ -182,6 +207,7 @@ pub(super) fn parse(data: &[u8]) -> Result<ClipInfo> {
         programs.push(Program {
             start_packet,
             streams,
+            codings,
         });
     }
     if sequences.is_empty() || programs.is_empty() {
@@ -423,6 +449,131 @@ mod tests {
         assert_eq!(video.metadata.hdr.dolby_vision, Some(true));
         assert_eq!(video.metadata.hdr.hdr10plus, Some(true));
         assert_eq!(video.metadata.color.primaries, Some(9));
+    }
+
+    /// A clip information file of 100 source packets with one clock
+    /// sequence and `programs`: each one's start and its streams' packet ids
+    /// and attributes.
+    /// A declared stream: its packet id and attributes.
+    type Declared<'a> = (u16, &'a [u8]);
+    /// A program: its start packet and its streams.
+    type Authored<'a> = (u32, &'a [Declared<'a>]);
+
+    fn clip_information(programs: &[Authored<'_>]) -> Vec<u8> {
+        let mut bytes = b"HDMV0200".to_vec();
+        bytes.resize(40, 0);
+        bytes.extend(16_u32.to_be_bytes());
+        let mut clip = [0_u8; 16];
+        clip[12..16].copy_from_slice(&100_u32.to_be_bytes());
+        bytes.extend(clip);
+        let sequence_at = bytes.len() as u32;
+        let mut sequence = vec![0, 1, 0, 0, 0, 0, 1, 0];
+        sequence.extend(0x1011_u16.to_be_bytes());
+        sequence.extend(0_u32.to_be_bytes());
+        sequence.extend(0_u32.to_be_bytes());
+        sequence.extend(45_000_u32.to_be_bytes());
+        bytes.extend((sequence.len() as u32).to_be_bytes());
+        bytes.extend(sequence);
+        let program_at = bytes.len() as u32;
+        let mut section = vec![0, programs.len() as u8];
+        for (start, streams) in programs {
+            section.extend(start.to_be_bytes());
+            section.extend(0x100_u16.to_be_bytes());
+            section.extend([streams.len() as u8, 0]);
+            for (pid, attributes) in *streams {
+                section.extend(pid.to_be_bytes());
+                section.push(attributes.len() as u8);
+                section.extend_from_slice(attributes);
+            }
+        }
+        bytes.extend((section.len() as u32).to_be_bytes());
+        bytes.extend(section);
+        bytes[8..12].copy_from_slice(&sequence_at.to_be_bytes());
+        bytes[12..16].copy_from_slice(&program_at.to_be_bytes());
+        bytes
+    }
+    const VIDEO: &[u8] = &[0x24, 0x81, 0x30, 0x22, 0x80];
+    const AUDIO: &[u8] = &[0x83, 0x61, b'e', b'n', b'g'];
+    const GRAPHICS: &[u8] = &[0x90, b'e', b'n', b'g'];
+    const TEXT: &[u8] = &[0x92, 1, b'f', b'r', b'a'];
+
+    fn declared(pid: u16, coding_type: u8, codec: &str) -> crate::DiscClipStream {
+        crate::DiscClipStream {
+            pid,
+            coding_type,
+            codec: Some(codec.into()),
+        }
+    }
+
+    #[test]
+    fn a_clip_declares_each_programs_packet_ids_and_coding_types() {
+        let first: &[Declared<'_>] = &[(0x1011, VIDEO), (0x1100, AUDIO), (0x1200, GRAPHICS)];
+        let second: &[Declared<'_>] = &[(0x1011, VIDEO), (0x1800, TEXT)];
+        let info = parse(&clip_information(&[(0, first), (40, second)])).unwrap();
+        assert_eq!(
+            info.declared_programs(),
+            [
+                crate::DiscClipProgram {
+                    start_packet: 0,
+                    streams: vec![
+                        declared(0x1011, 0x24, "hevc"),
+                        declared(0x1100, 0x83, "truehd"),
+                        declared(0x1200, 0x90, "hdmv_pgs_subtitle"),
+                    ],
+                },
+                crate::DiscClipProgram {
+                    start_packet: 40,
+                    streams: vec![
+                        declared(0x1011, 0x24, "hevc"),
+                        declared(0x1800, 0x92, "hdmv_text_subtitle"),
+                    ],
+                },
+            ]
+        );
+        assert_eq!(info.stream_count(), 5);
+        // A program that declares no streams.
+        let empty = parse(&clip_information(&[(0, &[])])).unwrap();
+        assert_eq!(
+            empty.declared_programs(),
+            [crate::DiscClipProgram::default()]
+        );
+    }
+
+    #[test]
+    fn a_clip_whose_programs_cannot_be_read_declares_nothing() {
+        let streams: &[Declared<'_>] = &[(0x1011, VIDEO), (0x1100, AUDIO)];
+        let whole = clip_information(&[(0, streams)]);
+        assert!(parse(&whole).is_ok());
+        for cut in 0..whole.len() {
+            assert!(parse(&whole[..cut]).is_err(), "cut at {cut}");
+        }
+        for (name, programs) in [
+            (
+                "a coding type no reference names",
+                &[(0x1011, &[0x77_u8][..])][..],
+            ),
+            ("no coding type", &[(0x1011, &[][..])][..]),
+            ("a packet id past 13 bits", &[(0x2000, VIDEO)][..]),
+            (
+                "a repeated packet id",
+                &[(0x1011, VIDEO), (0x1011, VIDEO)][..],
+            ),
+        ] {
+            assert!(
+                parse(&clip_information(&[(0, programs)])).is_err(),
+                "{name}"
+            );
+        }
+        // A program that starts past the clip or before the one it follows.
+        assert!(parse(&clip_information(&[(100, streams)])).is_err());
+        assert!(parse(&clip_information(&[(40, streams), (40, streams)])).is_err());
+        // More streams than a clip may declare.
+        let many: Vec<Declared<'_>> = (0..255).map(|pid| (pid, GRAPHICS)).collect();
+        let programs: Vec<Authored<'_>> = (0..17).map(|start| (start, &many[..])).collect();
+        assert!(matches!(
+            parse(&clip_information(&programs)),
+            Err(ImageError::Budget)
+        ));
     }
 
     #[test]

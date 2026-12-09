@@ -828,6 +828,8 @@ pub struct DiscSegment {
     /// The camera angle this segment belongs to.
     pub angle: u32,
     /// The clip's sequence id, for formats that number them; `None` elsewhere.
+    /// On Blu-ray it is the play item's system time clock id, which names a
+    /// clock sequence in the clip information.
     pub sequence_id: Option<u8>,
 }
 
@@ -897,6 +899,57 @@ pub struct DiscSubpath {
     pub clips: Vec<String>,
 }
 
+/// One entry a Blu-ray playlist's extension data lists, by its two
+/// identifiers. Only that the entry is present is reported, not what it
+/// holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscExtensionEntry {
+    /// The entry's first identifier.
+    pub id1: u16,
+    /// The entry's second identifier.
+    pub id2: u16,
+}
+
+/// One elementary stream a Blu-ray clip's information file declares.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscClipStream {
+    /// The packet id that carries the stream.
+    pub pid: u16,
+    /// The clip information's coding type byte, the same numbering as
+    /// [`DiscTableStream::coding_type`].
+    pub coding_type: u8,
+    /// The codec the coding type names; `None` for a coding type this crate
+    /// does not recognize.
+    pub codec: Option<String>,
+}
+
+/// The streams a Blu-ray clip declares from one source packet on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscClipProgram {
+    /// The source packet, counted from the start of the clip, where the
+    /// program begins; it lasts until the next program's start.
+    pub start_packet: u32,
+    /// The declared streams, in the clip information's order.
+    pub streams: Vec<DiscClipStream>,
+}
+
+/// The streams a Blu-ray clip declares in its clip information file.
+///
+/// A clip is listed once per disc, however many play items and titles play
+/// it, so its streams are not repeated per play item. A play item's clip is
+/// the entry whose `path` equals that item's [`DiscSegment::path`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscClip {
+    /// The clip's path inside the disc, as [`DiscSegment::path`] spells it.
+    pub path: String,
+    /// The clip's programs, in packet order.
+    pub programs: Vec<DiscClipProgram>,
+}
+
 /// What a Blu-ray index entry starts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -964,6 +1017,9 @@ pub struct DiscTitle {
     pub stream_tables: Vec<DiscStreamTable>,
     /// The paths a Blu-ray playlist plays beside its main clips.
     pub subpaths: Vec<DiscSubpath>,
+    /// The entries a Blu-ray playlist's extension data lists, in the order
+    /// it lists them; empty when it has none and for other disc formats.
+    pub extension_data: Vec<DiscExtensionEntry>,
     /// The title's chapters.
     pub chapters: Vec<Chapter>,
     /// The title's streams.
@@ -1009,6 +1065,12 @@ pub struct DiscMetadata {
     /// numbers them; empty for other formats and when `MovieObject.bdmv` is
     /// missing or cannot be read.
     pub movie_objects: Vec<DiscMovieObject>,
+    /// The streams each Blu-ray clip a title plays declares, one entry per
+    /// clip, ordered by path. Kept on the disc rather than on each title or
+    /// play item because clips repeat across both. A clip that is missing,
+    /// or whose clip information is missing or cannot be read, is not
+    /// listed; empty for other formats.
+    pub clips: Vec<DiscClip>,
     /// Every playable title found.
     pub titles: Vec<DiscTitle>,
     /// The title the analysis describes; `None` when none is selected.
