@@ -33,6 +33,11 @@ is a released version.
 - `DiscClip::pmt_order` lists the packet ids in the order the clip's
   program map table lists them, read from the bytes title inspection
   already reads. It is empty for a clip no inspected title plays.
+- Blu-ray playlists with the same clips and times are aliases of one title
+  (`DiscTitle::aliases`) only when they also have the same joins, stream
+  tables, subpaths, angle count, chapters and extension data. A playlist
+  that offers other audio, subtitles or subpaths over the same timeline is
+  now its own title, with its own stream table.
 
 ## 0.2.4 - 2026-12-09
 

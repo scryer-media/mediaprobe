@@ -19,8 +19,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::{
-    ANALYSIS_REVISION, AnalysisDetails, DiscMetadata, DiscSegment, DiscSelection, DiscTitle,
-    ProbeReport, ProbeStatus, Provenance,
+    ANALYSIS_REVISION, AnalysisDetails, DiscMetadata, DiscPlayItem, DiscSegment, DiscSelection,
+    DiscStreamTable, DiscTitle, ProbeReport, ProbeStatus, Provenance,
 };
 
 use crate::source::{BoundedSource, Extent, ExtentSource, FileSource, MediaSource};
@@ -830,20 +830,59 @@ impl Hash for Timeline<'_> {
         }
     }
 }
+/// Whether two titles play the same thing in every way a consumer can see:
+/// the same clips with the same IN and OUT times, angles and clock sequences;
+/// per play item the same join, raw IN and OUT times and stream table; the
+/// same subpaths, angle count, chapters and extension data. Only then is one
+/// an alias of the other.
+fn same_playback(a: &DiscTitle, b: &DiscTitle) -> bool {
+    /// The stream table a play item uses; `Some(None)` for an index past the
+    /// title's tables, so it never matches an item without a table.
+    fn table<'t>(title: &'t DiscTitle, item: &DiscPlayItem) -> Option<Option<&'t DiscStreamTable>> {
+        item.stream_table
+            .map(|index| title.stream_tables.get(index as usize))
+    }
+    a.segments == b.segments
+        && a.angle_count == b.angle_count
+        && a.play_items.len() == b.play_items.len()
+        && a.play_items.iter().zip(&b.play_items).all(|(x, y)| {
+            x.connection_condition == y.connection_condition
+                && x.in_time_45k == y.in_time_45k
+                && x.out_time_45k == y.out_time_45k
+                && table(a, x) == table(b, y)
+        })
+        && a.subpaths == b.subpaths
+        && a.chapters == b.chapters
+        && a.extension_data == b.extension_data
+        && a.extension_data_unreadable == b.extension_data_unreadable
+}
 fn deduplicate_titles(titles: &mut Vec<DiscTitle>) {
     titles.sort_by_key(|title| numeric_id(&title.id));
-    // The first title with each timeline keeps it; later ones become its aliases.
-    let mut first_with: HashMap<Timeline<'_>, usize> = HashMap::with_capacity(titles.len());
+    // The first title that plays each thing keeps it; later ones that play
+    // the same become its aliases. Titles that share a timeline but differ in
+    // anything else stay separate.
+    let mut keepers: HashMap<Timeline<'_>, Vec<usize>> = HashMap::with_capacity(titles.len());
     let keeper: Vec<usize> = titles
         .iter()
         .enumerate()
         .map(|(index, title)| {
-            Timeline::new(&title.segments).map_or(index, |timeline| {
-                *first_with.entry(timeline).or_insert(index)
-            })
+            let Some(timeline) = Timeline::new(&title.segments) else {
+                return index;
+            };
+            let candidates = keepers.entry(timeline).or_default();
+            match candidates
+                .iter()
+                .find(|&&candidate| same_playback(&titles[candidate], title))
+            {
+                Some(&candidate) => candidate,
+                None => {
+                    candidates.push(index);
+                    index
+                }
+            }
         })
         .collect();
-    drop(first_with);
+    drop(keepers);
     let mut position = vec![0; titles.len()];
     let mut distinct: Vec<DiscTitle> = Vec::new();
     for (index, title) in titles.drain(..).enumerate() {
@@ -946,7 +985,7 @@ mod tests {
             if !title.segments.is_empty()
                 && let Some(previous) = distinct
                     .iter_mut()
-                    .find(|previous| previous.segments == title.segments)
+                    .find(|previous| same_playback(previous, &title))
             {
                 previous.aliases.push(title.id);
             } else {
@@ -974,6 +1013,29 @@ mod tests {
                         angle: next(2),
                         sequence_id: [None, Some(0), Some(1)][next(3) as usize],
                     })
+                    .collect::<Vec<_>>();
+                // Mostly the same tables, joins, subpaths and extension data,
+                // so shared timelines both fold and stay apart.
+                let tables = [
+                    DiscStreamTable::default(),
+                    DiscStreamTable {
+                        audio: vec![crate::DiscTableStream {
+                            pid: Some(0x1100),
+                            coding_type: 0x81,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ];
+                let stream_tables =
+                    vec![tables[0].clone(), tables[(next(4) == 0) as usize].clone()];
+                let play_items = segments
+                    .iter()
+                    .map(|_| DiscPlayItem {
+                        connection_condition: [1, 1, 1, 5][next(4) as usize],
+                        stream_table: [Some(0), Some(0), Some(1), None][next(4) as usize],
+                        ..Default::default()
+                    })
                     .collect();
                 DiscTitle {
                     // Repeated and non-numeric ids exercise the stable sort.
@@ -983,6 +1045,17 @@ mod tests {
                         _ => format!("{:05}", index),
                     },
                     segments,
+                    play_items,
+                    stream_tables,
+                    subpaths: (0..u32::from(next(5) == 0))
+                        .map(|_| crate::DiscSubpath {
+                            kind: 5,
+                            clips: vec![format!("BDMV/STREAM/{:05}.M2TS", next(2))],
+                        })
+                        .collect(),
+                    extension_data: (0..u32::from(next(5) == 0))
+                        .map(|_| crate::DiscExtensionEntry { id1: 1, id2: 1 })
+                        .collect(),
                     ..Default::default()
                 }
             })

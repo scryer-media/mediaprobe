@@ -1037,7 +1037,10 @@ pub struct DiscIndex {
 pub struct DiscTitle {
     /// The title's identifier, such as a playlist number.
     pub id: String,
-    /// Other identifiers that name the same title.
+    /// Other identifiers that name the same title: titles that play the same
+    /// clips, times, joins, stream tables, subpaths, angles, chapters and
+    /// extension data as this one. Titles that differ in any of these are
+    /// listed separately.
     pub aliases: Vec<String>,
     /// The title's duration; `None` when unknown.
     pub duration_seconds: Option<f64>,

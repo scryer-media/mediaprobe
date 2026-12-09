@@ -1288,6 +1288,167 @@ mod tests {
         assert!(playlist(&mpls(&items, &crowded), "1".into()).is_err());
     }
 
+    /// Two play items over the same clips and times, each with `tail`, and
+    /// the playlist's `subpaths`.
+    fn shared_timeline(id: &str, tail: &[u8], subpaths: &[Vec<u8>]) -> DiscTitle {
+        playlist(
+            &mpls(&[item("00001", 1, tail), item("00002", 1, tail)], subpaths),
+            id.into(),
+        )
+        .unwrap()
+    }
+    fn folded(mut titles: Vec<DiscTitle>) -> Vec<DiscTitle> {
+        super::super::deduplicate_titles(&mut titles);
+        titles
+    }
+    fn identities(titles: &[DiscTitle]) -> Vec<(&str, Vec<&str>)> {
+        titles
+            .iter()
+            .map(|title| {
+                (
+                    title.id.as_str(),
+                    title.aliases.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect()
+    }
+    /// One AC-3 track, and a table that offers TrueHD before that AC-3 track.
+    fn audio_tables() -> (Vec<u8>, Vec<u8>) {
+        let video = entry(&[1, 0x10, 0x11], &[0x1b, 0x61]);
+        let ac3 = entry(&[1, 0x11, 0x00], &[0x81, 0x61, b'e', b'n', b'g']);
+        let truehd = entry(&[1, 0x11, 0x01], &[0x83, 0x61, b'e', b'n', b'g']);
+        (
+            table([1, 1, 0, 0, 0, 0, 0], &[video.clone(), ac3.clone()]),
+            table([1, 2, 0, 0, 0, 0, 0], &[video, truehd, ac3]),
+        )
+    }
+
+    #[test]
+    fn playlists_with_one_timeline_and_the_same_tables_fold() {
+        let (single, _) = audio_tables();
+        let titles = folded(vec![
+            shared_timeline("00800", &single, &[]),
+            shared_timeline("00004", &single, &[]),
+        ]);
+        assert_eq!(identities(&titles), [("00004", vec!["00800"])]);
+        assert_eq!(titles[0].stream_tables.len(), 1);
+        assert_eq!(titles[0].stream_tables[0].audio.len(), 1);
+    }
+
+    #[test]
+    fn playlists_with_one_timeline_and_other_audio_stay_two_titles() {
+        let (single, both) = audio_tables();
+        let titles = folded(vec![
+            shared_timeline("00800", &both, &[]),
+            shared_timeline("00004", &single, &[]),
+        ]);
+        assert_eq!(identities(&titles), [("00004", vec![]), ("00800", vec![])]);
+        let audio = |title: &DiscTitle| {
+            title.stream_tables[0]
+                .audio
+                .iter()
+                .map(|stream| (stream.pid, stream.codec.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(audio(&titles[0]), [(Some(0x1100), Some("ac3".into()))]);
+        assert_eq!(
+            audio(&titles[1]),
+            [
+                (Some(0x1101), Some("truehd".into())),
+                (Some(0x1100), Some("ac3".into()))
+            ]
+        );
+        for title in &titles {
+            assert!(
+                title
+                    .play_items
+                    .iter()
+                    .all(|item| item.stream_table == Some(0))
+            );
+        }
+
+        // A difference in one play item's table is enough.
+        let mut mixed = shared_timeline("00800", &single, &[]);
+        mixed
+            .stream_tables
+            .push(shared_timeline("x", &both, &[]).stream_tables[0].clone());
+        mixed.play_items[1].stream_table = Some(1);
+        let titles = folded(vec![shared_timeline("00004", &single, &[]), mixed]);
+        assert_eq!(identities(&titles), [("00004", vec![]), ("00800", vec![])]);
+    }
+
+    #[test]
+    fn playlists_with_one_timeline_and_other_subpaths_stay_two_titles() {
+        let (single, _) = audio_tables();
+        let outside = |clip| subpath(5, &[sub_item(&[clip])]);
+        let titles = folded(vec![
+            shared_timeline("00001", &single, &[]),
+            shared_timeline("00002", &single, &[outside("00010")]),
+            shared_timeline("00003", &single, &[outside("00011")]),
+            shared_timeline("00004", &single, &[subpath(7, &[sub_item(&["00010"])])]),
+            shared_timeline("00005", &single, &[outside("00010")]),
+        ]);
+        assert_eq!(
+            identities(&titles),
+            [
+                ("00001", vec![]),
+                ("00002", vec!["00005"]),
+                ("00003", vec![]),
+                ("00004", vec![]),
+            ]
+        );
+        assert!(titles[0].subpaths.is_empty());
+        assert_eq!(titles[1].subpaths[0].clips, ["BDMV/STREAM/00010.M2TS"]);
+        assert_eq!(titles[2].subpaths[0].clips, ["BDMV/STREAM/00011.M2TS"]);
+        assert_eq!(titles[3].subpaths[0].kind, 7);
+    }
+
+    #[test]
+    fn any_other_difference_a_consumer_can_see_keeps_titles_apart() {
+        let (single, _) = audio_tables();
+        let base = shared_timeline("00001", &single, &[]);
+        type Change = (&'static str, fn(&mut DiscTitle));
+        let changes: [Change; 8] = [
+            ("angle count", |title| title.angle_count = 2),
+            ("join", |title| title.play_items[1].connection_condition = 5),
+            ("raw out time", |title| {
+                title.play_items[0].out_time_45k += 1
+            }),
+            ("secondary audio", |title| {
+                title.stream_tables[0].secondary_audio_count = 1
+            }),
+            ("language", |title| {
+                title.stream_tables[0].audio[0].language = Some("fra".into())
+            }),
+            ("chapters", |title| {
+                title.chapters.push(Chapter {
+                    id: "1".into(),
+                    start_seconds: 0.0,
+                    ..Default::default()
+                })
+            }),
+            ("extension data", |title| {
+                title
+                    .extension_data
+                    .push(DiscExtensionEntry { id1: 2, id2: 1 })
+            }),
+            ("unreadable extension data", |title| {
+                title.extension_data_unreadable = true
+            }),
+        ];
+        for (name, change) in changes {
+            let mut other = base.clone();
+            other.id = "00002".into();
+            change(&mut other);
+            let titles = folded(vec![base.clone(), other]);
+            assert_eq!(
+                identities(&titles),
+                [("00001", vec![]), ("00002", vec![])],
+                "{name}"
+            );
+        }
+    }
+
     /// An ExtensionData block: its length, the data address and padding,
     /// the count, the entries `(id1, id2, start, length)` and then `data`.
     fn extension_block(count: u8, entries: &[(u16, u16, u32, u32)], data: &[u8]) -> Vec<u8> {
