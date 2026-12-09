@@ -910,6 +910,26 @@ pub struct DiscIndexEntry {
     pub interactive: bool,
 }
 
+/// What one Blu-ray movie object can start, read from the commands that
+/// name their target outright. The commands are not run: a target listed
+/// here is one the object holds, whatever condition guards it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscMovieObject {
+    /// The playlists its play commands name, by playlist number, in command
+    /// order with repeats left out.
+    pub playlists: Vec<u32>,
+    /// The index titles its jump and call commands name, in command order
+    /// with repeats left out: `0` is the top menu, `0xffff` first play.
+    pub titles: Vec<u32>,
+    /// The movie objects its jump and call commands name, in command order
+    /// with repeats left out.
+    pub objects: Vec<u32>,
+    /// Whether a play, jump or call command takes its target from a
+    /// register, so the lists above are not everything it can start.
+    pub computed_targets: bool,
+}
+
 /// The index of a Blu-ray disc: what the disc starts with and its titles.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -985,6 +1005,10 @@ pub struct DiscMetadata {
     /// A Blu-ray disc's index; `None` for other formats and when the index
     /// is missing or cannot be read.
     pub index: Option<DiscIndex>,
+    /// A Blu-ray disc's movie objects, in the order [`DiscIndexEntry`]
+    /// numbers them; empty for other formats and when `MovieObject.bdmv` is
+    /// missing or cannot be read.
+    pub movie_objects: Vec<DiscMovieObject>,
     /// Every playable title found.
     pub titles: Vec<DiscTitle>,
     /// The title the analysis describes; `None` when none is selected.

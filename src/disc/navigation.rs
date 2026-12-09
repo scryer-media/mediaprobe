@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::{
-    Chapter, DiscIndex, DiscIndexEntry, DiscPlayItem, DiscSegment, DiscStreamTable, DiscSubpath,
-    DiscTableStream, DiscTitle, ProbeReport, ProbeStatus, ProbeWarning, StreamKind,
+    Chapter, DiscIndex, DiscIndexEntry, DiscMovieObject, DiscPlayItem, DiscSegment,
+    DiscStreamTable, DiscSubpath, DiscTableStream, DiscTitle, ProbeReport, ProbeStatus,
+    ProbeWarning, StreamKind,
 };
 
 use super::image::ImageError;
@@ -358,6 +359,69 @@ fn index_entry(entry: &[u8]) -> Option<DiscIndexEntry> {
         }),
         _ => None,
     }
+}
+
+/// The most targets of one kind a movie object reports.
+const MOVIE_OBJECT_TARGETS: usize = 4096;
+
+/// A Blu-ray `MovieObject.bdmv`: what each object's commands can start.
+///
+/// The commands are read, not run. `budget` is the number of targets the
+/// caller still accepts across the disc.
+pub(super) fn movie_objects(data: &[u8], budget: &mut usize) -> Result<Vec<DiscMovieObject>> {
+    if data.get(..4) != Some(b"MOBJ")
+        || !matches!(data.get(4..8), Some(b"0100" | b"0200" | b"0300"))
+    {
+        return Err(ImageError::Unsupported(
+            "Blu-ray movie object signature or version",
+        ));
+    }
+    let body = section(data, 40)?;
+    let count = usize::from(u16be(body, 4)?);
+    // Every object takes at least four bytes, so a short file cannot reserve
+    // room for objects it does not hold.
+    let mut objects = Vec::with_capacity(count.min(body.len().saturating_sub(6) / 4));
+    let mut at = 6;
+    for _ in 0..count {
+        let commands = usize::from(u16be(body, at + 2)?);
+        at += 4;
+        let mut object = DiscMovieObject::default();
+        let mut seen = HashSet::new();
+        for command in bounded(body, at, commands * 12)?.chunks_exact(12) {
+            at += 12;
+            // Only the branch group starts anything.
+            if command[0] >> 3 & 0x03 != 0 {
+                continue;
+            }
+            let option = command[1] & 0x0f;
+            let (kind, targets) = match (command[0] & 0x07, option) {
+                // Jump to or call a movie object.
+                (1, 0 | 2) => (0_u8, &mut object.objects),
+                // Jump to or call an index title.
+                (1, 1 | 3) => (1, &mut object.titles),
+                // Play a playlist: from its start, at a play item, at a mark.
+                (2, 0..=2) => (2, &mut object.playlists),
+                _ => continue,
+            };
+            // The target is the first operand: stated in the command, or
+            // held in a register the command names.
+            if command[0] >> 5 == 0 || command[1] & 0x80 == 0 {
+                object.computed_targets = true;
+                continue;
+            }
+            let target = u32::from_be_bytes([command[4], command[5], command[6], command[7]]);
+            if !seen.insert((kind, target)) {
+                continue;
+            }
+            if targets.len() >= MOVIE_OBJECT_TARGETS {
+                return Err(ImageError::Unsupported("Blu-ray movie object target count"));
+            }
+            *budget = budget.checked_sub(1).ok_or(ImageError::Budget)?;
+            targets.push(target);
+        }
+        objects.push(object);
+    }
+    Ok(objects)
 }
 
 #[derive(Debug)]
@@ -1195,6 +1259,145 @@ mod tests {
         entry[4] = playback << 6;
         entry[6..11].copy_from_slice(name);
         entry
+    }
+
+    /// One twelve-byte command of the branch group.
+    fn branch(sub_group: u8, option: u8, immediate: bool, target: u32) -> [u8; 12] {
+        let mut command = [0; 12];
+        command[0] = 1 << 5 | sub_group;
+        command[1] = u8::from(immediate) << 7 | option;
+        command[4..8].copy_from_slice(&target.to_be_bytes());
+        command
+    }
+    fn movie_object_bytes(objects: &[Vec<[u8; 12]>], count: u16) -> Vec<u8> {
+        let mut body = vec![0; 4];
+        body.extend_from_slice(&count.to_be_bytes());
+        for commands in objects {
+            body.extend_from_slice(&[0x80, 0]);
+            body.extend_from_slice(&(commands.len() as u16).to_be_bytes());
+            body.extend(commands.concat());
+        }
+        let mut bytes = b"MOBJ0200".to_vec();
+        bytes.resize(40, 0);
+        bytes.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        bytes.extend(body);
+        bytes
+    }
+
+    #[test]
+    fn a_movie_object_reports_the_targets_its_commands_name() {
+        // A command of the compare group whose bytes would read as a play.
+        let mut compare = branch(2, 0, true, 9);
+        compare[0] |= 1 << 3;
+        // A set-group command likewise.
+        let mut set = branch(2, 0, true, 9);
+        set[0] |= 2 << 3;
+        let objects = [
+            vec![
+                branch(2, 0, true, 800),
+                branch(2, 1, true, 801),
+                branch(2, 2, true, 800),
+                branch(2, 2, true, 802),
+                // Terminate playlist, link to a play item, link to a mark.
+                branch(2, 3, true, 7),
+                branch(2, 4, true, 7),
+                branch(2, 5, true, 7),
+                compare,
+                set,
+                // No operation, go to, break.
+                branch(0, 0, true, 3),
+                branch(0, 1, true, 3),
+                branch(0, 2, true, 3),
+            ],
+            vec![
+                branch(1, 0, true, 4),
+                branch(1, 1, true, 1),
+                branch(1, 2, true, 5),
+                branch(1, 3, true, 0xffff),
+                branch(1, 3, true, 0),
+                branch(1, 1, true, 1),
+                // Resume.
+                branch(1, 4, true, 6),
+            ],
+            // The playlist comes from a register.
+            vec![branch(2, 0, false, 2), branch(2, 0, true, 5)],
+            // A play command with no operand.
+            vec![{
+                let mut command = branch(2, 0, true, 5);
+                command[0] &= 0x1f;
+                command
+            }],
+            vec![],
+        ];
+        let mut budget = 100;
+        assert_eq!(
+            movie_objects(&movie_object_bytes(&objects, 5), &mut budget).unwrap(),
+            [
+                DiscMovieObject {
+                    playlists: vec![800, 801, 802],
+                    ..Default::default()
+                },
+                DiscMovieObject {
+                    titles: vec![1, 0xffff, 0],
+                    objects: vec![4, 5],
+                    ..Default::default()
+                },
+                DiscMovieObject {
+                    playlists: vec![5],
+                    computed_targets: true,
+                    ..Default::default()
+                },
+                DiscMovieObject {
+                    computed_targets: true,
+                    ..Default::default()
+                },
+                DiscMovieObject::default(),
+            ]
+        );
+        // One for each distinct target.
+        assert_eq!(budget, 100 - 9);
+    }
+
+    #[test]
+    fn a_movie_object_file_that_is_cut_short_unknown_or_too_large_is_refused() {
+        let bytes = movie_object_bytes(&[vec![branch(2, 0, true, 1), branch(2, 0, true, 2)]], 1);
+        let mut budget = 100;
+        assert_eq!(movie_objects(&bytes, &mut budget).unwrap().len(), 1);
+        for length in 0..bytes.len() {
+            assert!(
+                movie_objects(&bytes[..length], &mut 100).is_err(),
+                "{length} bytes"
+            );
+        }
+        // More objects declared than the file holds.
+        let declared = movie_object_bytes(&[vec![]], 2);
+        assert!(matches!(
+            movie_objects(&declared, &mut 100),
+            Err(ImageError::Malformed(_))
+        ));
+        let mut unknown = bytes.clone();
+        unknown[..4].copy_from_slice(b"MOBX");
+        assert!(matches!(
+            movie_objects(&unknown, &mut 100),
+            Err(ImageError::Unsupported(_))
+        ));
+        let mut version = bytes.clone();
+        version[4..8].copy_from_slice(b"0400");
+        assert!(matches!(
+            movie_objects(&version, &mut 100),
+            Err(ImageError::Unsupported(_))
+        ));
+        assert!(matches!(
+            movie_objects(&bytes, &mut 1),
+            Err(ImageError::Budget)
+        ));
+        let many: Vec<[u8; 12]> = (0..=MOVIE_OBJECT_TARGETS as u32)
+            .map(|playlist| branch(2, 0, true, playlist))
+            .collect();
+        assert!(matches!(
+            movie_objects(&movie_object_bytes(&[many], 1), &mut 100_000),
+            Err(ImageError::Unsupported(_))
+        ));
     }
 
     #[test]
