@@ -14,8 +14,9 @@ is a released version.
   listed.
 - `DiscTitle::extension_data` (`DiscExtensionEntry`) lists the `id1` and
   `id2` of each entry in a Blu-ray playlist's extension data, known or not.
-  What an entry holds is not read. A playlist whose extension data runs past
-  its bounds is malformed.
+  What an entry holds is not read. Extension data that runs past its bounds
+  lists nothing and sets `DiscTitle::extension_data_unreadable`; the
+  playlist itself still reads.
 - `DiscSegment::sequence_id` is documented as the play item's system time
   clock id on Blu-ray.
 

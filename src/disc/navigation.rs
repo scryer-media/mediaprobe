@@ -198,7 +198,12 @@ pub(super) fn playlist(data: &[u8], id: String) -> Result<DiscTitle> {
             );
         }
     }
-    title.extension_data = extension_data(data)?;
+    // The layout rests on one reference, so extension data that does not
+    // fit its bounds is reported as unreadable and never fails the playlist.
+    match extension_data(data) {
+        Ok(entries) => title.extension_data = entries,
+        Err(_) => title.extension_data_unreadable = true,
+    }
     Ok(title)
 }
 
@@ -207,16 +212,13 @@ pub(super) fn playlist(data: &[u8], id: String) -> Result<DiscTitle> {
 /// The header's third address points at the block: its length, a data
 /// address, three padding bytes and an entry count, then twelve bytes per
 /// entry: two identifiers, where the entry's data starts counted from the
-/// block's length field, and how long it is. An address of zero, or a
-/// header too short to hold one, is no block; an empty block lists nothing.
-/// What an entry holds is not read, so an unknown identifier is listed like
-/// any other. A block, entry table or entry that runs past its bounds is
-/// malformed.
+/// block's length field, and how long it is. An address of zero is no
+/// block; an empty block lists nothing. What an entry holds is not read, so
+/// an unknown identifier is listed like any other. A header too short to
+/// hold the address, or a block, entry table or entry that runs past its
+/// bounds, is an error, which the caller reports as unreadable.
 fn extension_data(data: &[u8]) -> Result<Vec<DiscExtensionEntry>> {
-    let Some(address) = data.get(16..20) else {
-        return Ok(Vec::new());
-    };
-    let at = u32be(address, 0)? as usize;
+    let at = u32be(data, 16)? as usize;
     if at == 0 {
         return Ok(Vec::new());
     }
@@ -1317,19 +1319,32 @@ mod tests {
     fn plain() -> Vec<u8> {
         mpls(&[item("00001", 1, &[])], &[])
     }
-    fn extension_ids(bytes: &[u8]) -> Result<Vec<(u16, u16)>> {
-        playlist(bytes, "1".into()).map(|title| {
-            title
-                .extension_data
-                .iter()
-                .map(|entry| (entry.id1, entry.id2))
-                .collect()
-        })
+    /// The extension ids a playlist lists; its extension data is readable.
+    fn extension_ids(bytes: &[u8]) -> Vec<(u16, u16)> {
+        let title = playlist(bytes, "1".into()).unwrap();
+        assert!(!title.extension_data_unreadable);
+        title
+            .extension_data
+            .iter()
+            .map(|entry| (entry.id1, entry.id2))
+            .collect()
+    }
+    /// Asserts the playlist's extension data is reported as unreadable and
+    /// that it otherwise reads as it would with no extension data at all.
+    fn assert_unreadable(bytes: &[u8], case: &str) {
+        let title = playlist(bytes, "1".into()).unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert!(title.extension_data_unreadable, "{case}");
+        assert!(title.extension_data.is_empty(), "{case}");
+        let mut without = bytes.to_vec();
+        without[16..20].fill(0);
+        let mut expected = playlist(&without, "1".into()).unwrap();
+        expected.extension_data_unreadable = true;
+        assert_eq!(title, expected, "{case}");
     }
 
     #[test]
     fn a_playlist_lists_its_extension_entries_known_or_not() {
-        assert_eq!(extension_ids(&plain()).unwrap(), []);
+        assert_eq!(extension_ids(&plain()), []);
         // Picture-in-picture, a stream table, subpaths, static metadata and
         // identifiers no reference names, in the block's order with repeats.
         let ids = [
@@ -1341,61 +1356,49 @@ mod tests {
             (0, 0),
             (2, 1),
         ];
-        assert_eq!(
-            extension_ids(&with_extension(plain(), &listing(&ids))).unwrap(),
-            ids
-        );
+        assert_eq!(extension_ids(&with_extension(plain(), &listing(&ids))), ids);
         // An empty block, and a block that lists nothing.
         assert_eq!(
-            extension_ids(&with_extension(plain(), &0_u32.to_be_bytes())).unwrap(),
+            extension_ids(&with_extension(plain(), &0_u32.to_be_bytes())),
             []
         );
-        assert_eq!(
-            extension_ids(&with_extension(plain(), &listing(&[]))).unwrap(),
-            []
-        );
+        assert_eq!(extension_ids(&with_extension(plain(), &listing(&[]))), []);
         // Entries without data, at the block's start or its very end.
         let block = extension_block(2, &[(1, 1, 0, 0), (2, 2, 4 + 8 + 24, 0)], &[]);
         assert_eq!(block.len(), 4 + 8 + 24);
         assert_eq!(
-            extension_ids(&with_extension(plain(), &block)).unwrap(),
+            extension_ids(&with_extension(plain(), &block)),
             [(1, 1), (2, 2)]
         );
         // The most a count byte can declare.
         let many: Vec<(u16, u16)> = (0..255).map(|id| (id, id + 1)).collect();
         assert_eq!(
-            extension_ids(&with_extension(plain(), &listing(&many))).unwrap(),
+            extension_ids(&with_extension(plain(), &listing(&many))),
             many
         );
-        // A header too short to hold the address names no block.
-        assert_eq!(extension_data(&plain()[..19]).unwrap(), []);
-        assert_eq!(extension_data(b"MPLS0200").unwrap(), []);
+        // A header too short to hold the address cannot be read.
+        assert!(extension_data(&plain()[..19]).is_err());
+        assert!(extension_data(b"MPLS0200").is_err());
     }
 
     #[test]
-    fn an_extension_block_that_overruns_its_bounds_is_malformed() {
+    fn extension_data_that_overruns_its_bounds_is_unreadable_not_fatal() {
         let block = listing(&[(1, 1), (3, 5)]);
         let whole = with_extension(plain(), &block);
-        assert!(extension_ids(&whole).is_ok());
+        assert_eq!(extension_ids(&whole), [(1, 1), (3, 5)]);
         let start = plain().len();
         // The file cut anywhere inside the block.
         for cut in start..whole.len() {
-            assert!(
-                matches!(extension_ids(&whole[..cut]), Err(ImageError::Malformed(_))),
-                "cut at {cut}"
-            );
+            assert_unreadable(&whole[..cut], &format!("cut at {cut}"));
         }
         // The block cut anywhere while its length still matches it: the
         // count, the entry table or an entry's data no longer fit.
         for length in 1..block.len() - 4 {
             let mut cut = block[..4 + length].to_vec();
             cut[..4].copy_from_slice(&(length as u32).to_be_bytes());
-            assert!(
-                matches!(
-                    extension_ids(&with_extension(plain(), &cut)),
-                    Err(ImageError::Malformed(_))
-                ),
-                "block of {length} bytes"
+            assert_unreadable(
+                &with_extension(plain(), &cut),
+                &format!("block of {length} bytes"),
             );
         }
         for (name, broken) in [
@@ -1421,28 +1424,20 @@ mod tests {
                 extension_block(1, &[(1, 1, u32::MAX, u32::MAX)], &[]),
             ),
         ] {
-            assert!(
-                matches!(
-                    extension_ids(&with_extension(plain(), &broken)),
-                    Err(ImageError::Malformed(_))
-                ),
-                "{name}"
-            );
+            assert_unreadable(&with_extension(plain(), &broken), name);
         }
         // An address past the end of the file.
         let mut beyond = plain();
         beyond[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert!(matches!(
-            extension_ids(&beyond),
-            Err(ImageError::Malformed(_))
-        ));
+        assert_unreadable(&beyond, "address past the file");
         // A block whose length runs past the file.
         let mut long = block.clone();
         long[..4].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert!(matches!(
-            extension_ids(&with_extension(plain(), &long)),
-            Err(ImageError::Malformed(_))
-        ));
+        assert_unreadable(&with_extension(plain(), &long), "block past the file");
+        // A playlist that cannot be read still fails for its own reasons.
+        let mut broken = with_extension(plain(), &long);
+        broken[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(playlist(&broken, "1".into()).is_err());
     }
 
     #[test]

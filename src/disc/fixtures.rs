@@ -1196,9 +1196,47 @@ fn a_disc_reports_each_played_clips_streams_and_each_playlists_extensions() {
         };
         assert_eq!(extensions("00001"), []);
         assert_eq!(extensions("00002"), [(1, 1), (2, 1), (0x7777, 9)]);
+        assert!(
+            disc.titles
+                .iter()
+                .all(|title| !title.extension_data_unreadable)
+        );
         assert_eq!(disc.selected_title_id.as_deref(), Some("00002"));
     }
     assert_eq!(image.clips, folder_disc.clips);
+
+    // Extension data whose block runs past the file is unreadable; the
+    // playlist reads as it does with none.
+    let plain = two_cut_disc();
+    let mut unreadable = plain.clone();
+    let mut playlist = with_extension_ids(plain[2].1.clone(), &[(1, 1)]);
+    let at = plain[2].1.len();
+    playlist[at..at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    unreadable[2].1 = playlist;
+    let read_both = |files: &[(&str, Vec<u8>)]| {
+        let image = inspect(
+            &mut Cursor::new(iso(files)),
+            Default::default(),
+            ProbeDepth::Full,
+        )
+        .unwrap();
+        let mut folder = MemoryFolder::new(files);
+        let folder = super::analyze_folder(&mut folder, Default::default(), &ProbeOptions::new());
+        [image, folder]
+    };
+    for (analysis, expected) in read_both(&unreadable).into_iter().zip(read_both(&plain)) {
+        assert_eq!(analysis.report.status, expected.report.status);
+        assert_eq!(analysis.streams, expected.streams);
+        let (disc, expected) = (analysis.disc.unwrap(), expected.disc.unwrap());
+        assert_eq!(disc.selected_title_id.as_deref(), Some("00002"));
+        assert_eq!(disc.clips, expected.clips);
+        for (title, expected) in disc.titles.iter().zip(&expected.titles) {
+            let mut expected = expected.clone();
+            expected.extension_data_unreadable = title.id == "00002";
+            assert!(title.extension_data.is_empty());
+            assert_eq!(title, &expected);
+        }
+    }
 
     // Clip information that cannot be read leaves its clip unlisted.
     files[3].1.truncate(60);
@@ -1228,7 +1266,9 @@ fn extension_entries_past_the_disc_budget_stop_the_read() {
     // 257 playlists of 255 entries stay within 65,536; 258 do not.
     let within = read(257);
     assert!(!within.report.budget_exhausted, "{:?}", within.report);
-    assert_eq!(within.disc.unwrap().titles[0].extension_data.len(), 255);
+    let disc = within.disc.unwrap();
+    assert_eq!(disc.titles[0].extension_data.len(), 255);
+    assert!(!disc.titles[0].extension_data_unreadable);
     let over = read(258);
     assert!(over.report.budget_exhausted);
     assert_eq!(over.report.status, ProbeStatus::Incomplete);

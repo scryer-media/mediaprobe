@@ -1020,6 +1020,8 @@ pub struct DiscTitle {
     /// The entries a Blu-ray playlist's extension data lists, in the order
     /// it lists them; empty when it has none and for other disc formats.
     pub extension_data: Vec<DiscExtensionEntry>,
+    /// Whether the playlist names extension data that does not fit its bounds, so none is listed.
+    pub extension_data_unreadable: bool,
     /// The title's chapters.
     pub chapters: Vec<Chapter>,
     /// The title's streams.
