@@ -1,4 +1,9 @@
-use crate::{Chapter, DiscSegment, DiscTitle, ProbeReport, ProbeStatus, ProbeWarning};
+use std::collections::HashMap;
+
+use crate::{
+    Chapter, DiscIndex, DiscIndexEntry, DiscPlayItem, DiscSegment, DiscStreamTable, DiscSubpath,
+    DiscTableStream, DiscTitle, ProbeReport, ProbeStatus, ProbeWarning, StreamKind,
+};
 
 use super::image::ImageError;
 use crate::warning;
@@ -84,6 +89,7 @@ pub(super) fn playlist(data: &[u8], id: String) -> Result<DiscTitle> {
     // room for items it does not hold.
     let mut starts = Vec::with_capacity(count.min(list.len().saturating_sub(at) / 34));
     let mut duration = 0.0;
+    let mut tables: HashMap<DiscStreamTable, u32> = HashMap::new();
     for _ in 0..count {
         let length = usize::from(u16be(list, at)?);
         let item = list
@@ -109,6 +115,8 @@ pub(super) fn playlist(data: &[u8], id: String) -> Result<DiscTitle> {
                 "Playlist contains a still or interactive hold",
             );
         }
+        // The stream table follows the fixed fields and any angle inventory.
+        let mut table_at = 32;
         if item[10] & 0x10 != 0 {
             let angles = *item
                 .get(32)
@@ -117,7 +125,25 @@ pub(super) fn playlist(data: &[u8], id: String) -> Result<DiscTitle> {
                 return Err(ImageError::Malformed("short Blu-ray angle inventory"));
             }
             title.angle_count = title.angle_count.max(u32::from(angles));
+            table_at = 34 + usize::from(angles - 1) * 10;
         }
+        let stream_table = match stream_table(item, table_at)? {
+            Some(table) => Some(match tables.get(&table) {
+                Some(index) => *index,
+                None => {
+                    // At most one table per play item, and those fit `u32`.
+                    let index = title.stream_tables.len() as u32;
+                    title.stream_tables.push(table.clone());
+                    tables.insert(table, index);
+                    index
+                }
+            }),
+            None => None,
+        };
+        title.play_items.push(DiscPlayItem {
+            connection_condition: item[10] & 0x0f,
+            stream_table,
+        });
         starts.push(duration);
         duration += f64::from(output - input) / 45_000.0;
         title.segments.push(DiscSegment {
@@ -129,6 +155,7 @@ pub(super) fn playlist(data: &[u8], id: String) -> Result<DiscTitle> {
         });
     }
     title.duration_seconds = Some(duration);
+    title.subpaths = subpaths(list, at, usize::from(u16be(list, 4)?))?;
     let mark_at = u32be(data, 12)? as usize;
     if mark_at != 0 {
         let marks = section(data, mark_at)?;
@@ -171,6 +198,166 @@ pub(super) fn playlist(data: &[u8], id: String) -> Result<DiscTitle> {
         }
     }
     Ok(title)
+}
+
+/// The stream table of a play item, which starts at `at`; `None` when the
+/// item ends before it or the table is empty.
+fn stream_table(item: &[u8], at: usize) -> Result<Option<DiscStreamTable>> {
+    if item.len() < at + 2 {
+        return Ok(None);
+    }
+    let body = bounded(item, at + 2, usize::from(u16be(item, at)?))?;
+    if body.is_empty() {
+        return Ok(None);
+    }
+    // Two reserved bytes, seven counts, five reserved bytes, then the entries.
+    let counts = bounded(body, 2, 7)?;
+    let mut at = 14;
+    let mut category = |count: u8| -> Result<Vec<DiscTableStream>> {
+        // An entry takes at least four bytes.
+        let mut streams =
+            Vec::with_capacity(usize::from(count).min(body.len().saturating_sub(at) / 4));
+        for _ in 0..count {
+            let entry = bounded(body, at + 1, usize::from(bounded(body, at, 1)?[0]))?;
+            at += 1 + entry.len();
+            let attributes = bounded(body, at + 1, usize::from(bounded(body, at, 1)?[0]))?;
+            at += 1 + attributes.len();
+            // Where the stream lives: 1 is the play item's clip, 2 and 3 are
+            // subpaths, which name the subpath before the packet id.
+            let (subpath, pid_at) = match bounded(entry, 0, 1)?[0] {
+                1 => (None, Some(1)),
+                2 => (Some(bounded(entry, 1, 1)?[0]), Some(3)),
+                3 => (Some(bounded(entry, 1, 1)?[0]), Some(2)),
+                _ => (None, None),
+            };
+            let coding_type = bounded(attributes, 0, 1)?[0];
+            let codec = super::clip_info::coding_type(coding_type);
+            // Audio states a format byte before its language and text
+            // subtitles a character code; graphics state the language first.
+            let language_at = match codec {
+                Some((StreamKind::Audio, _)) => Some(2),
+                Some((StreamKind::Subtitle, _)) if coding_type == 0x92 => Some(2),
+                Some((StreamKind::Subtitle, _)) => Some(1),
+                _ => None,
+            };
+            streams.push(DiscTableStream {
+                pid: pid_at.map(|at| u16be(entry, at)).transpose()?,
+                coding_type,
+                codec: codec.map(|(_, codec)| codec.into()),
+                language: language_at
+                    .and_then(|at| attributes.get(at..at + 3))
+                    .and_then(table_language),
+                subpath,
+            });
+        }
+        Ok(streams)
+    };
+    Ok(Some(DiscStreamTable {
+        video: category(counts[0])?,
+        audio: category(counts[1])?,
+        subtitles: category(counts[2])?,
+        menus: category(counts[3])?,
+        secondary_audio_count: counts[4],
+        secondary_video_count: counts[5],
+        pip_subtitle_count: counts[6],
+    }))
+}
+
+/// A stream table language as a lower-case code; `None` when it is absent,
+/// undetermined or not letters.
+fn table_language(language: &[u8]) -> Option<String> {
+    if !language.iter().all(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    let language = std::str::from_utf8(language).ok()?.to_ascii_lowercase();
+    (language != "und").then_some(language)
+}
+
+/// The `count` subpaths that follow a playlist's play items at `at`.
+fn subpaths(list: &[u8], mut at: usize, count: usize) -> Result<Vec<DiscSubpath>> {
+    // A subpath takes at least ten bytes.
+    let mut paths = Vec::with_capacity(count.min(list.len().saturating_sub(at) / 10));
+    let mut clip_budget = 4096_usize;
+    for _ in 0..count {
+        let path = section(list, at)?;
+        at += 4 + path.len();
+        let mut clips = Vec::new();
+        let mut item_at = 6;
+        for _ in 0..bounded(path, 5, 1)?[0] {
+            let item = bounded(path, item_at + 2, usize::from(u16be(path, item_at)?))?;
+            item_at += 2 + item.len();
+            clips.push(clip_path(bounded(item, 0, 9)?)?);
+            // The last flag bit marks further clips, listed after the fixed
+            // fields behind a count that includes the first clip.
+            if bounded(item, 12, 1)?[0] & 1 != 0 {
+                let further = usize::from(bounded(item, 28, 1)?[0]).saturating_sub(1);
+                for index in 0..further {
+                    clips.push(clip_path(bounded(item, 30 + index * 10, 9)?)?);
+                }
+            }
+            clip_budget = clip_budget
+                .checked_sub(clips.len())
+                .ok_or(ImageError::Unsupported("Blu-ray subpath clip count"))?;
+        }
+        paths.push(DiscSubpath {
+            kind: bounded(path, 1, 1)?[0],
+            clips,
+        });
+    }
+    Ok(paths)
+}
+
+/// The image path of the clip a nine-byte clip reference names.
+fn clip_path(reference: &[u8]) -> Result<String> {
+    let clip = std::str::from_utf8(&reference[..5])
+        .map_err(|_| ImageError::Malformed("invalid Blu-ray clip ID"))?;
+    if !clip.bytes().all(|byte| byte.is_ascii_digit()) || &reference[5..9] != b"M2TS" {
+        return Err(ImageError::Unsupported("Blu-ray clip identifier"));
+    }
+    Ok(format!("BDMV/STREAM/{clip}.M2TS"))
+}
+
+/// A Blu-ray `index.bdmv`: what the disc starts with and its titles.
+pub(super) fn index(data: &[u8]) -> Result<DiscIndex> {
+    if data.get(..4) != Some(b"INDX")
+        || !matches!(data.get(4..8), Some(b"0100" | b"0200" | b"0300"))
+    {
+        return Err(ImageError::Unsupported(
+            "Blu-ray index signature or version",
+        ));
+    }
+    let body = section(data, u32be(data, 8)? as usize)?;
+    let count = usize::from(u16be(body, 24)?);
+    let mut titles = Vec::with_capacity(count.min(body.len().saturating_sub(26) / 12));
+    for index in 0..count {
+        titles.push(index_entry(bounded(body, 26 + index * 12, 12)?).unwrap_or_default());
+    }
+    Ok(DiscIndex {
+        first_play: index_entry(bounded(body, 0, 12)?),
+        top_menu: index_entry(bounded(body, 12, 12)?),
+        titles,
+    })
+}
+
+/// One twelve-byte index entry; `None` when it names neither kind of object.
+fn index_entry(entry: &[u8]) -> Option<DiscIndexEntry> {
+    let playback = entry[4] >> 6;
+    match entry[0] >> 6 {
+        1 => Some(DiscIndexEntry {
+            movie_object: Some(u16::from_be_bytes([entry[6], entry[7]])),
+            java_object: None,
+            interactive: playback == 1,
+        }),
+        2 => Some(DiscIndexEntry {
+            movie_object: None,
+            java_object: std::str::from_utf8(&entry[6..11])
+                .ok()
+                .filter(|name| name.bytes().all(|byte| byte.is_ascii_digit()))
+                .map(str::to_owned),
+            interactive: playback == 3,
+        }),
+        _ => None,
+    }
 }
 
 #[derive(Debug)]
@@ -693,5 +880,384 @@ mod tests {
         bytes.extend_from_slice(&u32::MAX.to_be_bytes());
         bytes.resize(40, 0);
         assert!(playlist(&bytes, "1".into()).is_err());
+    }
+
+    /// One stream table entry: where the stream lives, then its attributes.
+    fn entry(place: &[u8], attributes: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![place.len() as u8];
+        bytes.extend_from_slice(place);
+        bytes.push(attributes.len() as u8);
+        bytes.extend_from_slice(attributes);
+        bytes
+    }
+    /// A stream table: its length, the counts, then the entries as given.
+    fn table(counts: [u8; 7], entries: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = vec![0, 0];
+        body.extend_from_slice(&counts);
+        body.extend_from_slice(&[0; 5]);
+        body.extend(entries.concat());
+        let mut bytes = (body.len() as u16).to_be_bytes().to_vec();
+        bytes.extend(body);
+        bytes
+    }
+    /// A play item of one second, with `tail` after its fixed fields.
+    fn item(clip: &str, flags: u8, tail: &[u8]) -> Vec<u8> {
+        let mut item = vec![0; 32];
+        item[..5].copy_from_slice(clip.as_bytes());
+        item[5..9].copy_from_slice(b"M2TS");
+        item[10] = flags;
+        item[16..20].copy_from_slice(&45_000_u32.to_be_bytes());
+        item.extend_from_slice(tail);
+        let mut bytes = (item.len() as u16).to_be_bytes().to_vec();
+        bytes.extend(item);
+        bytes
+    }
+    /// A sub play item naming `clips`, the first in the fixed fields.
+    fn sub_item(clips: &[&str]) -> Vec<u8> {
+        let mut item = vec![0; 28];
+        item[..5].copy_from_slice(clips[0].as_bytes());
+        item[5..9].copy_from_slice(b"M2TS");
+        if clips.len() > 1 {
+            item[12] = 1;
+            item.extend_from_slice(&[clips.len() as u8, 0]);
+            for clip in &clips[1..] {
+                item.extend_from_slice(clip.as_bytes());
+                item.extend_from_slice(b"M2TS");
+                item.push(0);
+            }
+        }
+        let mut bytes = (item.len() as u16).to_be_bytes().to_vec();
+        bytes.extend(item);
+        bytes
+    }
+    fn subpath(kind: u8, items: &[Vec<u8>]) -> Vec<u8> {
+        let mut path = vec![0, kind, 0, 0, 0, items.len() as u8];
+        path.extend(items.concat());
+        let mut bytes = (path.len() as u32).to_be_bytes().to_vec();
+        bytes.extend(path);
+        bytes
+    }
+    fn mpls(items: &[Vec<u8>], subpaths: &[Vec<u8>]) -> Vec<u8> {
+        let mut list = vec![0, 0];
+        list.extend_from_slice(&(items.len() as u16).to_be_bytes());
+        list.extend_from_slice(&(subpaths.len() as u16).to_be_bytes());
+        list.extend(items.concat());
+        list.extend(subpaths.concat());
+        let mut bytes = b"MPLS0200".to_vec();
+        bytes.extend_from_slice(&40_u32.to_be_bytes());
+        bytes.resize(40, 0);
+        bytes.extend_from_slice(&(list.len() as u32).to_be_bytes());
+        bytes.extend(list);
+        bytes
+    }
+    fn stream(
+        pid: Option<u16>,
+        coding_type: u8,
+        codec: Option<&str>,
+        language: Option<&str>,
+        subpath: Option<u8>,
+    ) -> DiscTableStream {
+        DiscTableStream {
+            pid,
+            coding_type,
+            codec: codec.map(str::to_owned),
+            language: language.map(str::to_owned),
+            subpath,
+        }
+    }
+    /// A table with every entry shape, its audio carried on `audio_pid`.
+    fn full_table(audio_pid: u16) -> Vec<u8> {
+        let [high, low] = audio_pid.to_be_bytes();
+        table(
+            [1, 3, 3, 1, 4, 5, 6],
+            &[
+                entry(&[1, 0x10, 0x11], &[0x1b, 0x61]),
+                entry(&[1, high, low], &[0x81, 0x61, b'e', b'n', b'g']),
+                // A longer entry than its fields need is skipped by length.
+                entry(
+                    &[1, 0x11, 0x01, 0, 0, 0],
+                    &[0x83, 0x61, b'J', b'P', b'N', 0],
+                ),
+                entry(&[1, 0x11, 0x02], &[0x99, 0x61, b'e', b'n', b'g']),
+                entry(&[1, 0x12, 0x00], &[0x90, b'u', b'n', b'd']),
+                entry(&[2, 4, 0, 0x12, 0x01], &[0x92, 1, b'f', b'r', b'a']),
+                entry(&[3, 5, 0x12, 0x02], &[0x90, 0, 0, 0]),
+                entry(&[0], &[0x91, b'e', b'n', b'g']),
+            ],
+        )
+    }
+
+    #[test]
+    fn a_playlist_reports_each_items_join_and_stream_table() {
+        let mut angled = vec![2, 0];
+        angled.extend_from_slice(b"00009M2TS\0");
+        angled.extend(full_table(0x1100));
+        let title = playlist(
+            &mpls(
+                &[
+                    item("00001", 1, &full_table(0x1100)),
+                    item("00002", 6, &full_table(0x1100)),
+                    item("00003", 5, &full_table(0x1105)),
+                    item("00004", 0x11, &angled),
+                    item("00005", 1, &[]),
+                    item("00006", 1, &[0, 0]),
+                ],
+                &[],
+            ),
+            "00001".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            title.play_items,
+            [
+                (1, Some(0)),
+                (6, Some(0)),
+                (5, Some(1)),
+                (1, Some(0)),
+                (1, None),
+                (1, None)
+            ]
+            .map(|(connection_condition, stream_table)| DiscPlayItem {
+                connection_condition,
+                stream_table,
+            })
+        );
+        assert_eq!(title.play_items.len(), title.segments.len());
+        assert_eq!(title.angle_count, 2);
+        assert_eq!(title.stream_tables.len(), 2);
+        assert_eq!(
+            title.stream_tables[0],
+            DiscStreamTable {
+                video: vec![stream(Some(0x1011), 0x1b, Some("h264"), None, None)],
+                audio: vec![
+                    stream(Some(0x1100), 0x81, Some("ac3"), Some("eng"), None),
+                    stream(Some(0x1101), 0x83, Some("truehd"), Some("jpn"), None),
+                    stream(Some(0x1102), 0x99, None, None, None),
+                ],
+                subtitles: vec![
+                    stream(Some(0x1200), 0x90, Some("hdmv_pgs_subtitle"), None, None),
+                    stream(
+                        Some(0x1201),
+                        0x92,
+                        Some("hdmv_text_subtitle"),
+                        Some("fra"),
+                        Some(4)
+                    ),
+                    stream(Some(0x1202), 0x90, Some("hdmv_pgs_subtitle"), None, Some(5)),
+                ],
+                menus: vec![stream(
+                    None,
+                    0x91,
+                    Some("hdmv_interactive_graphics"),
+                    Some("eng"),
+                    None
+                )],
+                secondary_audio_count: 4,
+                secondary_video_count: 5,
+                pip_subtitle_count: 6,
+            }
+        );
+        assert_eq!(title.stream_tables[1].audio[0].pid, Some(0x1105));
+        assert!(title.subpaths.is_empty());
+    }
+
+    #[test]
+    fn a_stream_table_that_overruns_its_item_is_malformed() {
+        let read = |tail: &[u8]| playlist(&mpls(&[item("00001", 1, tail)], &[]), "1".into());
+        let whole = table(
+            [1, 0, 0, 0, 0, 0, 0],
+            &[entry(&[1, 0x10, 0x11], &[0x1b, 0x61])],
+        );
+        assert!(read(&whole).is_ok());
+        // Every shorter table that still claims its full length.
+        for cut in 2..whole.len() {
+            assert!(read(&whole[..cut]).is_err(), "cut at {cut}");
+        }
+        for (name, broken) in [
+            (
+                "more streams than entries",
+                table([2, 0, 0, 0, 0, 0, 0], &[entry(&[1, 0x10, 0x11], &[0x1b])]),
+            ),
+            (
+                "no place",
+                table([1, 0, 0, 0, 0, 0, 0], &[entry(&[], &[0x1b])]),
+            ),
+            (
+                "no packet id",
+                table([1, 0, 0, 0, 0, 0, 0], &[entry(&[1, 0x10], &[0x1b])]),
+            ),
+            (
+                "no subpath packet id",
+                table([0, 1, 0, 0, 0, 0, 0], &[entry(&[2, 4, 0, 0x12], &[0x81])]),
+            ),
+            (
+                "no coding type",
+                table([1, 0, 0, 0, 0, 0, 0], &[entry(&[1, 0x10, 0x11], &[])]),
+            ),
+            ("counts cut short", vec![0, 5, 0, 0, 1, 0, 0]),
+        ] {
+            assert!(read(&broken).is_err(), "{name}");
+        }
+        // A language field cut short is no language, not an error.
+        let short = table(
+            [0, 1, 0, 0, 0, 0, 0],
+            &[entry(&[1, 0x11, 0x00], &[0x81, 0x61, b'e'])],
+        );
+        assert_eq!(
+            read(&short).unwrap().stream_tables[0].audio[0].language,
+            None
+        );
+    }
+
+    #[test]
+    fn a_playlist_reports_its_subpaths_and_their_clips() {
+        let items = [item("00001", 1, &[])];
+        let title = playlist(
+            &mpls(
+                &items,
+                &[
+                    subpath(7, &[sub_item(&["00010"])]),
+                    subpath(
+                        5,
+                        &[sub_item(&["00011", "00012", "00013"]), sub_item(&["00014"])],
+                    ),
+                    subpath(3, &[]),
+                ],
+            ),
+            "1".into(),
+        )
+        .unwrap();
+        let clip = |id: &str| format!("BDMV/STREAM/{id}.M2TS");
+        assert_eq!(
+            title.subpaths,
+            [
+                DiscSubpath {
+                    kind: 7,
+                    clips: vec![clip("00010")]
+                },
+                DiscSubpath {
+                    kind: 5,
+                    clips: ["00011", "00012", "00013", "00014"].map(clip).to_vec()
+                },
+                DiscSubpath {
+                    kind: 3,
+                    clips: Vec::new()
+                },
+            ]
+        );
+        assert!(
+            title
+                .report
+                .warnings
+                .iter()
+                .any(|warning| warning.code == warning::BLURAY_SUBPATHS)
+        );
+        let whole = mpls(&items, &[subpath(5, &[sub_item(&["00011", "00012"])])]);
+        for cut in 1..=40 {
+            let mut bytes = whole[..whole.len() - cut].to_vec();
+            let length = (bytes.len() - 44) as u32;
+            bytes[40..44].copy_from_slice(&length.to_be_bytes());
+            assert!(playlist(&bytes, "1".into()).is_err(), "cut {cut} bytes");
+        }
+        for clips in [&["0001x"][..], &["00011", "abcde"][..]] {
+            assert!(
+                playlist(&mpls(&items, &[subpath(5, &[sub_item(clips)])]), "1".into()).is_err()
+            );
+        }
+        let many: Vec<String> = (0..255).map(|index| format!("{index:05}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let crowded: Vec<Vec<u8>> = (0..17).map(|_| subpath(5, &[sub_item(&many)])).collect();
+        assert!(playlist(&mpls(&items, &crowded), "1".into()).is_err());
+    }
+
+    fn index_bytes(entries: &[[u8; 12]], count: u16) -> Vec<u8> {
+        let mut body = entries[0].to_vec();
+        body.extend_from_slice(&entries[1]);
+        body.extend_from_slice(&count.to_be_bytes());
+        body.extend(entries[2..].concat());
+        let mut bytes = b"INDX0200".to_vec();
+        bytes.extend_from_slice(&40_u32.to_be_bytes());
+        bytes.resize(40, 0);
+        bytes.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        bytes.extend(body);
+        bytes
+    }
+    fn movie(object: u16, playback: u8) -> [u8; 12] {
+        let mut entry = [0; 12];
+        entry[0] = 0x40;
+        entry[4] = playback << 6;
+        entry[6..8].copy_from_slice(&object.to_be_bytes());
+        entry
+    }
+    fn java(name: &[u8; 5], playback: u8) -> [u8; 12] {
+        let mut entry = [0; 12];
+        entry[0] = 0x80;
+        entry[4] = playback << 6;
+        entry[6..11].copy_from_slice(name);
+        entry
+    }
+
+    #[test]
+    fn an_index_reports_what_each_entry_starts() {
+        let hdmv = |movie_object, interactive| DiscIndexEntry {
+            movie_object: Some(movie_object),
+            java_object: None,
+            interactive,
+        };
+        let bdj = |name: Option<&str>, interactive| DiscIndexEntry {
+            movie_object: None,
+            java_object: name.map(str::to_owned),
+            interactive,
+        };
+        let entries = [
+            movie(0, 0),
+            java(b"00001", 3),
+            // The access type shares the first byte with the object type.
+            {
+                let mut entry = movie(7, 0);
+                entry[0] |= 0x30;
+                entry
+            },
+            movie(0xffff, 1),
+            java(b"00002", 2),
+            java(b"0000x", 2),
+            [0; 12],
+            [0xc0; 12],
+        ];
+        assert_eq!(
+            index(&index_bytes(&entries, 6)).unwrap(),
+            DiscIndex {
+                first_play: Some(hdmv(0, false)),
+                top_menu: Some(bdj(Some("00001"), true)),
+                titles: vec![
+                    hdmv(7, false),
+                    hdmv(0xffff, true),
+                    bdj(Some("00002"), false),
+                    bdj(None, false),
+                    DiscIndexEntry::default(),
+                    DiscIndexEntry::default(),
+                ],
+            }
+        );
+        let empty = index(&index_bytes(&[[0; 12], [0; 12]], 0)).unwrap();
+        assert_eq!(empty, DiscIndex::default());
+    }
+
+    #[test]
+    fn an_index_that_is_cut_short_or_unknown_is_refused() {
+        let whole = index_bytes(&[movie(0, 0), movie(1, 0), movie(2, 0)], 1);
+        assert!(index(&whole).is_ok());
+        for cut in 0..whole.len() {
+            assert!(index(&whole[..cut]).is_err(), "cut at {cut}");
+        }
+        // More titles counted than the section holds.
+        assert!(index(&index_bytes(&[movie(0, 0), movie(1, 0), movie(2, 0)], 2)).is_err());
+        assert!(index(&index_bytes(&[movie(0, 0), movie(1, 0)], u16::MAX)).is_err());
+        let mut other = whole.clone();
+        other[..4].copy_from_slice(b"MOBJ");
+        assert!(index(&other).is_err());
+        other = whole;
+        other[4..8].copy_from_slice(b"0400");
+        assert!(index(&other).is_err());
     }
 }

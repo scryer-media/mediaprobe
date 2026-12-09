@@ -899,6 +899,7 @@ fn a_disc_folder_reads_as_its_image_does() {
     for (title, image_title) in disc.titles.iter().zip(&image_disc.titles) {
         assert_eq!(title.id, image_title.id);
         assert_eq!(title.segments, image_title.segments);
+        assert_eq!(title.play_items, image_title.play_items);
         assert_eq!(title.streams, image_title.streams);
         assert_eq!(title.duration_seconds, image_title.duration_seconds);
         assert_eq!(title.report.status, image_title.report.status);
@@ -937,6 +938,58 @@ fn a_saved_selection_names_the_folder_title() {
     assert_eq!(disc.selected_title_id.as_deref(), Some("00001"));
     assert!(!disc.automatic_selection);
     assert_eq!(analysis.duration_seconds, Some(65_536.0 / 45_000.0));
+}
+
+#[test]
+fn a_disc_reports_its_index_and_how_each_title_plays_its_clips() {
+    let mut files = two_cut_disc();
+    // First play runs movie object 0; one title, which runs movie object 1.
+    let mut index = b"INDX0300".to_vec();
+    index.extend_from_slice(&40_u32.to_be_bytes());
+    index.resize(40, 0);
+    index.extend_from_slice(&38_u32.to_be_bytes());
+    for object in [0_u8, 0xff, 1] {
+        if object == 1 {
+            index.extend_from_slice(&1_u16.to_be_bytes());
+        }
+        index.extend_from_slice(&[0x40, 0, 0, 0, 0, 0, 0, object, 0, 0, 0, 0]);
+    }
+    files[0].1 = index;
+    let read = |index: Vec<u8>| {
+        let mut files = files.clone();
+        files[0].1 = index;
+        let mut folder = MemoryFolder::new(&files);
+        super::analyze_folder(&mut folder, Default::default(), &ProbeOptions::new())
+            .disc
+            .unwrap()
+    };
+    let disc = read(files[0].1.clone());
+    assert_eq!(disc.disc_type, "uhd_bluray");
+    let entry = |movie_object| crate::DiscIndexEntry {
+        movie_object: Some(movie_object),
+        ..Default::default()
+    };
+    assert_eq!(
+        disc.index,
+        Some(crate::DiscIndex {
+            first_play: Some(entry(0)),
+            top_menu: Some(entry(0xff)),
+            titles: vec![entry(1)],
+        })
+    );
+    for title in &disc.titles {
+        assert_eq!(title.play_items.len(), title.segments.len());
+        for item in &title.play_items {
+            assert_eq!(item.connection_condition, 1);
+            assert_eq!(item.stream_table, None);
+        }
+    }
+    // An index that cannot be read leaves the disc readable, without one.
+    let mut cut = files[0].1.clone();
+    cut.truncate(60);
+    let disc = read(cut);
+    assert_eq!(disc.index, None);
+    assert_eq!(disc.selected_title_id.as_deref(), Some("00002"));
 }
 
 #[test]

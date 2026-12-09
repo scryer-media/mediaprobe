@@ -3,6 +3,21 @@
 All notable changes to this project are documented in this file. Each heading
 is a released version.
 
+## 0.2.3 - 2026-12-08
+
+- A Blu-ray title reports how its playlist plays each clip:
+  `DiscTitle::play_items` (`DiscPlayItem`) holds each item's connection
+  condition and stream table, `DiscTitle::stream_tables` (`DiscStreamTable`,
+  `DiscTableStream`) the video, audio, subtitle and menu streams the playlist
+  offers with their packet ids, codecs and languages, and
+  `DiscTitle::subpaths` (`DiscSubpath`) the paths played beside the main
+  clips. A playlist whose stream table or subpaths overrun their bounds is
+  malformed.
+- `DiscMetadata::index` (`DiscIndex`, `DiscIndexEntry`) reports what
+  `index.bdmv` starts first, its top menu and its numbered titles: the movie
+  or Java object each runs and whether it is marked interactive. It is `None`
+  when the index is missing or cannot be read.
+
 ## 0.2.2 - 2026-12-08
 
 - `probe_disc_folder` probes a disc stored as a folder of files (a `BDMV` or
