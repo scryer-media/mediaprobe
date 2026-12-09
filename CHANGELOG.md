@@ -3,6 +3,15 @@
 All notable changes to this project are documented in this file. Each heading
 is a released version.
 
+## 0.2.4 - 2026-12-09
+
+- `DiscMetadata::movie_objects` (`DiscMovieObject`) reports what each object
+  in a Blu-ray `MovieObject.bdmv` can start: the playlists its play commands
+  name, the index titles and movie objects its jump and call commands name,
+  and whether any such command takes its target from a register. The
+  commands are read, not run. The list is empty when the file is missing or
+  cannot be read.
+
 ## 0.2.3 - 2026-12-08
 
 - A Blu-ray title reports how its playlist plays each clip:

@@ -197,6 +197,12 @@ fn inspect_image(
             }
             disc.index = navigation::index(&index).ok();
         }
+        if let Some(objects) = image.files.get("BDMV/MOVIEOBJECT.BDMV") {
+            let objects = read_navigation(source, objects, &mut navigation_budget)?;
+            let mut target_budget = 262_144_usize;
+            disc.movie_objects =
+                navigation::movie_objects(&objects, &mut target_budget).unwrap_or_default();
+        }
         for (path, file) in &image.files {
             if !path.starts_with("BDMV/PLAYLIST/") || !path.ends_with(".MPLS") {
                 continue;

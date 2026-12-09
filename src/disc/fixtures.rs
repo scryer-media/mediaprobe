@@ -984,6 +984,43 @@ fn a_disc_reports_its_index_and_how_each_title_plays_its_clips() {
             assert_eq!(item.stream_table, None);
         }
     }
+    assert!(disc.movie_objects.is_empty());
+    // Movie object 0 jumps to title 1; movie object 1 plays playlist 2.
+    let mut objects = b"MOBJ0200".to_vec();
+    objects.resize(40, 0);
+    objects.extend_from_slice(&38_u32.to_be_bytes());
+    objects.extend_from_slice(&[0, 0, 0, 0, 0, 2]);
+    for (sub_group, option, target) in [(1_u8, 1_u8, 1_u8), (2, 0, 2)] {
+        objects.extend_from_slice(&[0, 0, 0, 1]);
+        objects.extend_from_slice(&[0x20 | sub_group, 0x80 | option, 0, 0]);
+        objects.extend_from_slice(&[0, 0, 0, target, 0, 0, 0, 0]);
+    }
+    let with_objects = |objects: Vec<u8>| {
+        let mut files = files.clone();
+        files.push(("BDMV/MovieObject.bdmv", objects));
+        let mut folder = MemoryFolder::new(&files);
+        super::analyze_folder(&mut folder, Default::default(), &ProbeOptions::new())
+            .disc
+            .unwrap()
+    };
+    assert_eq!(
+        with_objects(objects.clone()).movie_objects,
+        [
+            crate::DiscMovieObject {
+                titles: vec![1],
+                ..Default::default()
+            },
+            crate::DiscMovieObject {
+                playlists: vec![2],
+                ..Default::default()
+            },
+        ]
+    );
+    // Movie objects that cannot be read leave the disc readable, without them.
+    objects.truncate(60);
+    let disc = with_objects(objects);
+    assert!(disc.movie_objects.is_empty());
+    assert_eq!(disc.selected_title_id.as_deref(), Some("00002"));
     // An index that cannot be read leaves the disc readable, without one.
     let mut cut = files[0].1.clone();
     cut.truncate(60);
