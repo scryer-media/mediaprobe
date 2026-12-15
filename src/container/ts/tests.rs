@@ -698,11 +698,72 @@ fn crowded_program_map(programs: u16) -> (Vec<u8>, usize) {
 }
 
 #[test]
+fn the_program_map_order_lists_every_stream_as_the_table_does() {
+    let pat = [0, 1, 0xe1, 0x00];
+    let mut bytes = psi_packets(PAT_PID, &section(0, 1, &pat));
+    // Audio, then video, then a data stream no track is made for.
+    let mut body = vec![0xf0, 0x11, 0xf0, 0x00];
+    for (stream_type, pid) in [(0x0f_u8, 0x1100_u16), (0x1b, 0x1011), (0x05, 0x1800)] {
+        body.extend_from_slice(&[stream_type, 0xe0 | (pid >> 8) as u8, pid as u8, 0xf0, 0]);
+    }
+    bytes.extend(psi_packets(0x100, &section(0x02, 1, &body)));
+    let mut order = vec![7];
+    let raw = parse_ts_source_reporting(
+        &mut std::io::Cursor::new(bytes.clone()),
+        ProbeDepth::Identify,
+        &mut order,
+    )
+    .unwrap();
+    assert_eq!(order, [0x1100, 0x1011, 0x1800]);
+    assert!(raw.tracks.len() < order.len());
+
+    // A stream whose descriptors run past the table ends the list there.
+    let mut cut = vec![0xf0, 0x11, 0xf0, 0x00];
+    cut.extend_from_slice(&[0x1b, 0xf0, 0x11, 0xf0, 0]);
+    cut.extend_from_slice(&[0x0f, 0xf1, 0x00, 0xf0, 0x40]);
+    let mut truncated = psi_packets(PAT_PID, &section(0, 1, &pat));
+    truncated.extend(psi_packets(0x100, &section(0x02, 1, &cut)));
+    let mut order = Vec::new();
+    let _ = parse_ts_source_reporting(
+        &mut std::io::Cursor::new(truncated),
+        ProbeDepth::Identify,
+        &mut order,
+    );
+    assert_eq!(order, [0x1011]);
+
+    // No table, no order.
+    let mut order = vec![7];
+    assert!(
+        parse_ts_source_reporting(
+            &mut std::io::Cursor::new(psi_packets(PAT_PID, &section(0, 1, &pat))),
+            ProbeDepth::Identify,
+            &mut order,
+        )
+        .is_err()
+    );
+    assert_eq!(order, [7]);
+}
+
+#[test]
 fn a_crowded_program_map_reports_a_bounded_inventory() {
     let (bytes, declared) = crowded_program_map(6);
     assert!(declared > ELEMENTARY_STREAM_LIMIT);
-    let raw = parse_ts_source(&mut std::io::Cursor::new(bytes), ProbeDepth::Identify).unwrap();
+    let mut order = Vec::new();
+    let raw = parse_ts_source_reporting(
+        &mut std::io::Cursor::new(bytes),
+        ProbeDepth::Identify,
+        &mut order,
+    )
+    .unwrap();
     assert_eq!(raw.tracks.len(), ELEMENTARY_STREAM_LIMIT);
+    // The order is bounded the same way, and keeps the table's first streams.
+    assert_eq!(order.len(), ELEMENTARY_STREAM_LIMIT);
+    assert!(
+        order
+            .iter()
+            .copied()
+            .eq(0x20..0x20 + ELEMENTARY_STREAM_LIMIT as u16)
+    );
     let report = &raw.details.report;
     assert_eq!(report.status, crate::ProbeStatus::Incomplete);
     assert!(

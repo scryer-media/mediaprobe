@@ -17,6 +17,17 @@ impl ClipInfo {
             .map(|program| program.streams.len())
             .sum()
     }
+    /// The programs as the disc reports them: each one's start and the
+    /// packet id and coding type of each stream it declares.
+    pub(super) fn declared_programs(&self) -> Vec<crate::DiscClipProgram> {
+        self.programs
+            .iter()
+            .map(|program| crate::DiscClipProgram {
+                start_packet: program.start_packet,
+                streams: program.declared.clone(),
+            })
+            .collect()
+    }
     pub(super) fn point_count(&self) -> usize {
         self.entry_maps
             .iter()
@@ -35,6 +46,8 @@ struct Sequence {
 struct Program {
     start_packet: u32,
     streams: Vec<StreamDetail>,
+    /// Each stream as the disc reports it, in declaration order.
+    declared: Vec<crate::DiscClipStream>,
 }
 
 struct Fields<'a> {
@@ -162,6 +175,7 @@ pub(super) fn parse(data: &[u8]) -> Result<ClipInfo> {
             return Err(ImageError::Malformed("invalid CLPI program sequence"));
         }
         let mut streams = Vec::new();
+        let mut declared = Vec::new();
         for _ in 0..count {
             let pid = inventory.word()?;
             let length = inventory.byte()? as usize;
@@ -174,6 +188,7 @@ pub(super) fn parse(data: &[u8]) -> Result<ClipInfo> {
                 return Err(ImageError::Malformed("invalid CLPI stream PID"));
             }
             streams.push(stream(pid, attributes)?);
+            declared.push(declared_stream(pid, attributes));
             stream_count += 1;
             if stream_count > 4096 {
                 return Err(ImageError::Budget);
@@ -182,6 +197,7 @@ pub(super) fn parse(data: &[u8]) -> Result<ClipInfo> {
         programs.push(Program {
             start_packet,
             streams,
+            declared,
         });
     }
     if sequences.is_empty() || programs.is_empty() {
@@ -211,6 +227,21 @@ impl ClipInfo {
     #[cfg(test)]
     pub(super) fn streams_for(&self, segment: &DiscSegment) -> Result<Vec<StreamDetail>> {
         self.streams_in(&self.packet_range(segment)?)
+    }
+
+    /// The index of the program a packet range starts in, and whether the
+    /// range runs into a later program; `None` when no program covers its
+    /// start.
+    pub(super) fn programs_in(&self, range: &std::ops::Range<u32>) -> Option<(u32, bool)> {
+        let first = self
+            .programs
+            .iter()
+            .rposition(|program| program.start_packet <= range.start)?;
+        let crosses = self
+            .programs
+            .get(first + 1)
+            .is_some_and(|next| next.start_packet < range.end);
+        Some((u32::try_from(first).ok()?, crosses))
     }
 
     /// The declared streams for a packet range [`Self::packet_range`] resolved.
@@ -281,6 +312,41 @@ impl ClipInfo {
             ))
         }
     }
+}
+
+/// A stream as the disc reports it: its coding type and, where both
+/// references agree on the attribute layout, the raw format and rate codes.
+fn declared_stream(pid: u16, attributes: &[u8]) -> crate::DiscClipStream {
+    let coding = attributes.first().copied().unwrap_or_default();
+    let mut declared = crate::DiscClipStream {
+        pid,
+        coding_type: coding,
+        codec: coding_type(coding).map(|(_, codec)| codec.into()),
+        ..Default::default()
+    };
+    // HEVC (0x24) and the MVC dependent view (0x20) are left out: only one
+    // reference lays out their attributes.
+    let audio = matches!(coding, 3 | 4 | 0x80..=0x86 | 0xa1 | 0xa2);
+    if (audio || matches!(coding, 1 | 2 | 0x1b | 0xea))
+        && let Some(&format_rate) = attributes.get(1)
+    {
+        declared.format_code = Some(format_rate >> 4);
+        declared.rate_code = Some(format_rate & 15);
+        if audio {
+            declared.channels = match format_rate >> 4 {
+                1 => Some(1),
+                3 => Some(2),
+                _ => None,
+            };
+            declared.sample_rate = match format_rate & 15 {
+                1 => Some(48_000),
+                4 => Some(96_000),
+                5 => Some(192_000),
+                _ => None,
+            };
+        }
+    }
+    declared
 }
 
 /// The kind and codec a Blu-ray stream coding type names.
@@ -423,6 +489,213 @@ mod tests {
         assert_eq!(video.metadata.hdr.dolby_vision, Some(true));
         assert_eq!(video.metadata.hdr.hdr10plus, Some(true));
         assert_eq!(video.metadata.color.primaries, Some(9));
+    }
+
+    /// A clip information file of 100 source packets with one clock
+    /// sequence and `programs`: each one's start and its streams' packet ids
+    /// and attributes.
+    /// A declared stream: its packet id and attributes.
+    type Declared<'a> = (u16, &'a [u8]);
+    /// A program: its start packet and its streams.
+    type Authored<'a> = (u32, &'a [Declared<'a>]);
+
+    fn clip_information(programs: &[Authored<'_>]) -> Vec<u8> {
+        let mut bytes = b"HDMV0200".to_vec();
+        bytes.resize(40, 0);
+        bytes.extend(16_u32.to_be_bytes());
+        let mut clip = [0_u8; 16];
+        clip[12..16].copy_from_slice(&100_u32.to_be_bytes());
+        bytes.extend(clip);
+        let sequence_at = bytes.len() as u32;
+        let mut sequence = vec![0, 1, 0, 0, 0, 0, 1, 0];
+        sequence.extend(0x1011_u16.to_be_bytes());
+        sequence.extend(0_u32.to_be_bytes());
+        sequence.extend(0_u32.to_be_bytes());
+        sequence.extend(45_000_u32.to_be_bytes());
+        bytes.extend((sequence.len() as u32).to_be_bytes());
+        bytes.extend(sequence);
+        let program_at = bytes.len() as u32;
+        let mut section = vec![0, programs.len() as u8];
+        for (start, streams) in programs {
+            section.extend(start.to_be_bytes());
+            section.extend(0x100_u16.to_be_bytes());
+            section.extend([streams.len() as u8, 0]);
+            for (pid, attributes) in *streams {
+                section.extend(pid.to_be_bytes());
+                section.push(attributes.len() as u8);
+                section.extend_from_slice(attributes);
+            }
+        }
+        bytes.extend((section.len() as u32).to_be_bytes());
+        bytes.extend(section);
+        bytes[8..12].copy_from_slice(&sequence_at.to_be_bytes());
+        bytes[12..16].copy_from_slice(&program_at.to_be_bytes());
+        bytes
+    }
+    const VIDEO: &[u8] = &[0x24, 0x81, 0x30, 0x22, 0x80];
+    const AUDIO: &[u8] = &[0x83, 0x61, b'e', b'n', b'g'];
+    const GRAPHICS: &[u8] = &[0x90, b'e', b'n', b'g'];
+    const TEXT: &[u8] = &[0x92, 1, b'f', b'r', b'a'];
+
+    fn declared(pid: u16, coding_type: u8, codec: &str) -> crate::DiscClipStream {
+        crate::DiscClipStream {
+            pid,
+            coding_type,
+            codec: Some(codec.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_clip_declares_each_programs_packet_ids_and_coding_types() {
+        let first: &[Declared<'_>] = &[(0x1011, VIDEO), (0x1100, AUDIO), (0x1200, GRAPHICS)];
+        let second: &[Declared<'_>] = &[(0x1011, VIDEO), (0x1800, TEXT)];
+        let info = parse(&clip_information(&[(0, first), (40, second)])).unwrap();
+        assert_eq!(
+            info.declared_programs(),
+            [
+                crate::DiscClipProgram {
+                    start_packet: 0,
+                    streams: vec![
+                        declared(0x1011, 0x24, "hevc"),
+                        crate::DiscClipStream {
+                            format_code: Some(6),
+                            rate_code: Some(1),
+                            sample_rate: Some(48_000),
+                            ..declared(0x1100, 0x83, "truehd")
+                        },
+                        declared(0x1200, 0x90, "hdmv_pgs_subtitle"),
+                    ],
+                },
+                crate::DiscClipProgram {
+                    start_packet: 40,
+                    streams: vec![
+                        declared(0x1011, 0x24, "hevc"),
+                        declared(0x1800, 0x92, "hdmv_text_subtitle"),
+                    ],
+                },
+            ]
+        );
+        assert_eq!(info.stream_count(), 5);
+        // A program that declares no streams.
+        let empty = parse(&clip_information(&[(0, &[])])).unwrap();
+        assert_eq!(
+            empty.declared_programs(),
+            [crate::DiscClipProgram::default()]
+        );
+    }
+
+    #[test]
+    fn a_clip_whose_programs_cannot_be_read_declares_nothing() {
+        let streams: &[Declared<'_>] = &[(0x1011, VIDEO), (0x1100, AUDIO)];
+        let whole = clip_information(&[(0, streams)]);
+        assert!(parse(&whole).is_ok());
+        for cut in 0..whole.len() {
+            assert!(parse(&whole[..cut]).is_err(), "cut at {cut}");
+        }
+        for (name, programs) in [
+            (
+                "a coding type no reference names",
+                &[(0x1011, &[0x77_u8][..])][..],
+            ),
+            ("no coding type", &[(0x1011, &[][..])][..]),
+            ("a packet id past 13 bits", &[(0x2000, VIDEO)][..]),
+            (
+                "a repeated packet id",
+                &[(0x1011, VIDEO), (0x1011, VIDEO)][..],
+            ),
+        ] {
+            assert!(
+                parse(&clip_information(&[(0, programs)])).is_err(),
+                "{name}"
+            );
+        }
+        // A program that starts past the clip or before the one it follows.
+        assert!(parse(&clip_information(&[(100, streams)])).is_err());
+        assert!(parse(&clip_information(&[(40, streams), (40, streams)])).is_err());
+        // More streams than a clip may declare.
+        let many: Vec<Declared<'_>> = (0..255).map(|pid| (pid, GRAPHICS)).collect();
+        let programs: Vec<Authored<'_>> = (0..17).map(|start| (start, &many[..])).collect();
+        assert!(matches!(
+            parse(&clip_information(&programs)),
+            Err(ImageError::Budget)
+        ));
+    }
+
+    #[test]
+    fn a_declared_stream_reports_its_raw_codes_and_what_they_name() {
+        let codes = |attributes: &[u8]| {
+            let stream = declared_stream(0x1100, attributes);
+            (
+                stream.format_code,
+                stream.rate_code,
+                stream.channels,
+                stream.sample_rate,
+            )
+        };
+        // Audio: mono, stereo and multi-channel at each named rate.
+        assert_eq!(
+            codes(&[0x80, 0x11]),
+            (Some(1), Some(1), Some(1), Some(48_000))
+        );
+        assert_eq!(
+            codes(&[0x81, 0x34]),
+            (Some(3), Some(4), Some(2), Some(96_000))
+        );
+        assert_eq!(
+            codes(&[0x86, 0x65]),
+            (Some(6), Some(5), None, Some(192_000))
+        );
+        // Combined codes name more than one value, so nothing is decoded.
+        assert_eq!(codes(&[0x83, 0xcc]), (Some(12), Some(12), None, None));
+        assert_eq!(codes(&[0x85, 0xce]), (Some(12), Some(14), None, None));
+        // Reserved values in both nibbles stay raw.
+        assert_eq!(codes(&[0xa2, 0xff]), (Some(15), Some(15), None, None));
+        assert_eq!(codes(&[3, 0x00]), (Some(0), Some(0), None, None));
+        // Video: format and frame rate, nothing decoded.
+        assert_eq!(codes(&[0x1b, 0x62, 0x30]), (Some(6), Some(2), None, None));
+        assert_eq!(codes(&[0xea, 0x41]), (Some(4), Some(1), None, None));
+        assert_eq!(codes(&[1, 0x13]), (Some(1), Some(3), None, None));
+        // HEVC and the MVC dependent view: only one reference lays them out.
+        assert_eq!(
+            codes(&[0x24, 0x81, 0x30, 0x22, 0x80]),
+            (None, None, None, None)
+        );
+        assert_eq!(codes(&[0x20, 0x61, 0x30]), (None, None, None, None));
+        // Graphics, text and unknown codings carry no such byte.
+        assert_eq!(codes(&[0x90, b'e', b'n', b'g']), (None, None, None, None));
+        assert_eq!(
+            codes(&[0x92, 1, b'f', b'r', b'a']),
+            (None, None, None, None)
+        );
+        assert_eq!(codes(&[0x77, 0x11]), (None, None, None, None));
+        // A truncated attribute block reports nothing rather than guessing.
+        assert_eq!(codes(&[0x81]), (None, None, None, None));
+        assert_eq!(codes(&[0x1b]), (None, None, None, None));
+        assert_eq!(codes(&[]), (None, None, None, None));
+        assert_eq!(declared_stream(0x1100, &[]).coding_type, 0);
+    }
+
+    #[test]
+    fn a_packet_range_names_the_program_it_starts_in_and_any_it_runs_into() {
+        let streams: &[Declared<'_>] = &[(0x1011, VIDEO)];
+        let info = parse(&clip_information(&[
+            (0, streams),
+            (40, streams),
+            (70, streams),
+        ]))
+        .unwrap();
+        assert_eq!(info.programs_in(&(0..40)), Some((0, false)));
+        assert_eq!(info.programs_in(&(0..41)), Some((0, true)));
+        assert_eq!(info.programs_in(&(39..100)), Some((0, true)));
+        assert_eq!(info.programs_in(&(40..70)), Some((1, false)));
+        assert_eq!(info.programs_in(&(69..71)), Some((1, true)));
+        assert_eq!(info.programs_in(&(70..100)), Some((2, false)));
+        assert_eq!(info.programs_in(&(99..u32::MAX)), Some((2, false)));
+        // A range before the first program has none to start in.
+        let late = parse(&clip_information(&[(10, streams)])).unwrap();
+        assert_eq!(late.programs_in(&(0..10)), None);
+        assert_eq!(late.programs_in(&(10..u32::MAX)), Some((0, false)));
     }
 
     #[test]

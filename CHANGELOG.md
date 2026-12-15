@@ -3,6 +3,44 @@
 All notable changes to this project are documented in this file. Each heading
 is a released version.
 
+## 0.3.0 - 2026-12-15
+
+- **Breaking:** `DiscTitle` and `DiscMetadata` have new public fields, so
+  code that builds either with a struct literal must set them.
+- `DiscMetadata::clips` (`DiscClip`, `DiscClipProgram`, `DiscClipStream`)
+  reports, once per disc, the streams each Blu-ray clip a title plays
+  declares in its clip information: for each program, the source packet it
+  starts at and each stream's packet id, coding type and codec. A clip is
+  found by its path, which equals `DiscSegment::path`. A clip that is
+  missing, or whose clip information is missing or cannot be read, is not
+  listed.
+- `DiscTitle::extension_data` (`DiscExtensionEntry`) lists the `id1` and
+  `id2` of each entry in a Blu-ray playlist's extension data, known or not.
+  What an entry holds is not read. Extension data that runs past its bounds
+  lists nothing and sets `DiscTitle::extension_data_unreadable`; the
+  playlist itself still reads.
+- `DiscSegment::sequence_id` is documented as the play item's system time
+  clock id on Blu-ray.
+- `DiscPlayItem` reports each Blu-ray play item's raw IN and OUT times in
+  45 kHz ticks (`in_time_45k`, `out_time_45k`) and, where the clip
+  information establishes it, the bytes of the clip it plays
+  (`byte_offset`, `byte_length`, whole 192-byte source packets from access
+  point to access point), the clip program they start in (`program`) and
+  whether they run into a later one (`crosses_programs`). Where no range is
+  established these are `None`.
+- `DiscClipStream` reports the raw format and rate codes of audio and of
+  MPEG-1, MPEG-2, H.264 and VC-1 video (`format_code`, `rate_code`), and
+  for audio the channels and sampling rate those codes name (`channels`,
+  `sample_rate`).
+- `DiscClip::pmt_order` lists the packet ids in the order the clip's
+  program map table lists them, read from the bytes title inspection
+  already reads. It is empty for a clip no inspected title plays.
+- Blu-ray playlists with the same clips and times are aliases of one title
+  (`DiscTitle::aliases`) only when they also have the same joins, stream
+  tables, subpaths, angle count, chapters and extension data. A playlist
+  that offers other audio, subtitles or subpaths over the same timeline is
+  now its own title, with its own stream table.
+
 ## 0.2.4 - 2026-12-09
 
 - `DiscMetadata::movie_objects` (`DiscMovieObject`) reports what each object

@@ -1121,3 +1121,318 @@ fn an_untrustworthy_folder_is_reported_and_never_trusted() {
         );
     }
 }
+
+/// `playlist` with an ExtensionData block appended that lists `ids`, each
+/// entry without data.
+fn with_extension_ids(mut playlist: Vec<u8>, ids: &[(u16, u16)]) -> Vec<u8> {
+    let at = playlist.len() as u32;
+    playlist[16..20].copy_from_slice(&at.to_be_bytes());
+    let mut block = vec![0; 7];
+    block.push(ids.len() as u8);
+    for (id1, id2) in ids {
+        block.extend_from_slice(&id1.to_be_bytes());
+        block.extend_from_slice(&id2.to_be_bytes());
+        block.extend_from_slice(&[0; 8]);
+    }
+    playlist.extend_from_slice(&(block.len() as u32).to_be_bytes());
+    playlist.extend(block);
+    playlist
+}
+
+/// The packet ids the fixture clip's program map table lists, in order.
+const CLIP_PMT_ORDER: &[u16] = &[0x1011, 0x1100];
+
+#[test]
+fn a_disc_reports_each_played_clips_streams_and_each_playlists_extensions() {
+    let mut files = two_cut_disc();
+    files[2].1 = with_extension_ids(files[2].1.clone(), &[(1, 1), (2, 1), (0x7777, 9)]);
+    let image = inspect(
+        &mut Cursor::new(iso(&files)),
+        Default::default(),
+        ProbeDepth::Full,
+    )
+    .unwrap()
+    .disc
+    .unwrap();
+    let mut folder = MemoryFolder::new(&files);
+    let folder_disc = super::analyze_folder(&mut folder, Default::default(), &ProbeOptions::new())
+        .disc
+        .unwrap();
+    for disc in [&image, &folder_disc] {
+        // Clip 00009 is on the disc but no title plays it.
+        assert_eq!(
+            disc.clips,
+            [crate::DiscClip {
+                path: "BDMV/STREAM/00001.M2TS".into(),
+                programs: vec![crate::DiscClipProgram {
+                    start_packet: 0,
+                    streams: vec![
+                        crate::DiscClipStream {
+                            pid: 0x1011,
+                            coding_type: 0x1b,
+                            codec: Some("h264".into()),
+                            format_code: Some(6),
+                            rate_code: Some(2),
+                            ..Default::default()
+                        },
+                        crate::DiscClipStream {
+                            pid: 0x1100,
+                            coding_type: 3,
+                            codec: Some("mp2".into()),
+                            format_code: Some(3),
+                            rate_code: Some(1),
+                            channels: Some(2),
+                            sample_rate: Some(48_000),
+                        },
+                    ],
+                }],
+                pmt_order: CLIP_PMT_ORDER.to_vec(),
+            }]
+        );
+        // Every segment of every title finds its clip.
+        for title in &disc.titles {
+            for segment in &title.segments {
+                assert!(disc.clips.iter().any(|clip| clip.path == segment.path));
+            }
+        }
+        let extensions = |id: &str| {
+            disc.titles
+                .iter()
+                .find(|title| title.id == id)
+                .unwrap()
+                .extension_data
+                .iter()
+                .map(|entry| (entry.id1, entry.id2))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(extensions("00001"), []);
+        assert_eq!(extensions("00002"), [(1, 1), (2, 1), (0x7777, 9)]);
+        assert!(
+            disc.titles
+                .iter()
+                .all(|title| !title.extension_data_unreadable)
+        );
+        assert_eq!(disc.selected_title_id.as_deref(), Some("00002"));
+    }
+    assert_eq!(image.clips, folder_disc.clips);
+
+    // Extension data whose block runs past the file is unreadable; the
+    // playlist reads as it does with none.
+    let plain = two_cut_disc();
+    let mut unreadable = plain.clone();
+    let mut playlist = with_extension_ids(plain[2].1.clone(), &[(1, 1)]);
+    let at = plain[2].1.len();
+    playlist[at..at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    unreadable[2].1 = playlist;
+    let read_both = |files: &[(&str, Vec<u8>)]| {
+        let image = inspect(
+            &mut Cursor::new(iso(files)),
+            Default::default(),
+            ProbeDepth::Full,
+        )
+        .unwrap();
+        let mut folder = MemoryFolder::new(files);
+        let folder = super::analyze_folder(&mut folder, Default::default(), &ProbeOptions::new());
+        [image, folder]
+    };
+    for (analysis, expected) in read_both(&unreadable).into_iter().zip(read_both(&plain)) {
+        assert_eq!(analysis.report.status, expected.report.status);
+        assert_eq!(analysis.streams, expected.streams);
+        let (disc, expected) = (analysis.disc.unwrap(), expected.disc.unwrap());
+        assert_eq!(disc.selected_title_id.as_deref(), Some("00002"));
+        assert_eq!(disc.clips, expected.clips);
+        for (title, expected) in disc.titles.iter().zip(&expected.titles) {
+            let mut expected = expected.clone();
+            expected.extension_data_unreadable = title.id == "00002";
+            assert!(title.extension_data.is_empty());
+            assert_eq!(title, &expected);
+        }
+    }
+
+    // Clip information that cannot be read leaves its clip unlisted.
+    files[3].1.truncate(60);
+    let mut folder = MemoryFolder::new(&files);
+    let disc = super::analyze_folder(&mut folder, Default::default(), &ProbeOptions::new())
+        .disc
+        .unwrap();
+    assert!(disc.clips.is_empty());
+    assert_eq!(disc.titles.len(), 2);
+}
+
+#[test]
+fn extension_entries_past_the_disc_budget_stop_the_read() {
+    let ids: Vec<(u16, u16)> = (0..255).map(|id| (id, id)).collect();
+    let playlist = with_extension_ids(mpls(&[("00001", 0, 45_000)]), &ids);
+    let names: Vec<String> = (0..258)
+        .map(|index| format!("BDMV/PLAYLIST/{index:05}.MPLS"))
+        .collect();
+    let read = |count: usize| {
+        let files: Vec<(&str, Vec<u8>)> = names[..count]
+            .iter()
+            .map(|name| (name.as_str(), playlist.clone()))
+            .collect();
+        let mut folder = MemoryFolder::new(&files);
+        super::analyze_folder(&mut folder, Default::default(), &ProbeOptions::new())
+    };
+    // 257 playlists of 255 entries stay within 65,536; 258 do not.
+    let within = read(257);
+    assert!(!within.report.budget_exhausted, "{:?}", within.report);
+    let disc = within.disc.unwrap();
+    assert_eq!(disc.titles[0].extension_data.len(), 255);
+    assert!(!disc.titles[0].extension_data_unreadable);
+    let over = read(258);
+    assert!(over.report.budget_exhausted);
+    assert_eq!(over.report.status, ProbeStatus::Incomplete);
+}
+
+/// `clip_information` with a second program, declaring the first program's
+/// streams, that starts at source packet `start`.
+fn with_second_program(mut info: Vec<u8>, start: u32) -> Vec<u8> {
+    let field = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+    let program_at = field(&info, 12) as usize;
+    let length = field(&info, program_at) as usize;
+    let end = program_at + 4 + length;
+    // The first program follows the reserved byte and the count, and its
+    // streams follow its start, map packet id and two counts.
+    let mut program = start.to_be_bytes().to_vec();
+    program.extend_from_slice(&info[program_at + 10..program_at + 14]);
+    program.extend_from_slice(&info[program_at + 14..end]);
+    info.splice(end..end, program.iter().copied());
+    info[program_at + 5] += 1;
+    let length = (length + program.len()) as u32;
+    info[program_at..program_at + 4].copy_from_slice(&length.to_be_bytes());
+    let cpi_at = field(&info, 16) + program.len() as u32;
+    info[16..20].copy_from_slice(&cpi_at.to_be_bytes());
+    info
+}
+
+#[test]
+fn each_play_item_reports_the_bytes_it_plays_and_their_programs() {
+    let packets = (video_clip().len() / 192) as u32;
+    let read_both = |files: &[(&str, Vec<u8>)]| {
+        let image = inspect(
+            &mut Cursor::new(iso(files)),
+            Default::default(),
+            ProbeDepth::Full,
+        )
+        .unwrap()
+        .disc
+        .unwrap();
+        let mut folder = MemoryFolder::new(files);
+        let folder = super::analyze_folder(&mut folder, Default::default(), &ProbeOptions::new())
+            .disc
+            .unwrap();
+        [image, folder]
+    };
+    type Facts = (
+        u32,
+        u32,
+        Option<u64>,
+        Option<u64>,
+        Option<u32>,
+        Option<bool>,
+    );
+    let items = |disc: &crate::DiscMetadata, id: &str| -> Vec<Facts> {
+        disc.titles
+            .iter()
+            .find(|title| title.id == id)
+            .unwrap()
+            .play_items
+            .iter()
+            .map(|item| {
+                (
+                    item.in_time_45k,
+                    item.out_time_45k,
+                    item.byte_offset,
+                    item.byte_length,
+                    item.program,
+                    item.crosses_programs,
+                )
+            })
+            .collect()
+    };
+    let half = u64::from(packets) * 192;
+
+    // One program: each cut runs from its access point to the next.
+    for disc in read_both(&two_cut_disc()) {
+        assert_eq!(
+            items(&disc, "00002"),
+            [
+                (0, 65_536, Some(0), Some(half), Some(0), Some(false)),
+                (
+                    65_536,
+                    131_072,
+                    Some(half),
+                    Some(half),
+                    Some(0),
+                    Some(false)
+                ),
+            ]
+        );
+        assert_eq!(
+            items(&disc, "00001"),
+            [(0, 65_536, Some(0), Some(half), Some(0), Some(false))]
+        );
+        assert_eq!(disc.clips[0].pmt_order, CLIP_PMT_ORDER);
+    }
+
+    // A second program halfway through the first cut: that cut crosses into
+    // it and the second cut starts in it.
+    let mut files = two_cut_disc();
+    files[3].1 = with_second_program(files[3].1.clone(), packets / 2);
+    for disc in read_both(&files) {
+        assert_eq!(disc.clips[0].programs.len(), 2);
+        assert_eq!(disc.clips[0].programs[1].start_packet, packets / 2);
+        assert_eq!(
+            items(&disc, "00002"),
+            [
+                (0, 65_536, Some(0), Some(half), Some(0), Some(true)),
+                (
+                    65_536,
+                    131_072,
+                    Some(half),
+                    Some(half),
+                    Some(1),
+                    Some(false)
+                ),
+            ]
+        );
+    }
+
+    // No clip information, or one that claims more packets than the file
+    // holds: no range is established, so none is reported.
+    let mut missing = two_cut_disc();
+    missing.remove(3);
+    let mut oversized = two_cut_disc();
+    oversized[3].1 = authored_image::clpi(packets * 2 + 1, 131_072, &[(0, 0), (packets, 65_536)]);
+    for files in [missing, oversized] {
+        for disc in read_both(&files) {
+            assert_eq!(
+                items(&disc, "00002"),
+                [
+                    (0, 65_536, None, None, None, None),
+                    (65_536, 131_072, None, None, None, None),
+                ]
+            );
+        }
+    }
+
+    // Without an access point map, only an item that plays its whole clock
+    // sequence has a range; a trimmed one has none.
+    let mut unmapped = two_cut_disc();
+    let mut info = clip_information(packets * 2);
+    info[16..20].copy_from_slice(&[0; 4]);
+    unmapped[3].1 = info;
+    unmapped[1].1 = mpls(&[("00001", 0, 135_000)]);
+    unmapped[2].1 = mpls(&[("00001", 45_000, 90_000)]);
+    for disc in read_both(&unmapped) {
+        assert_eq!(
+            items(&disc, "00001"),
+            [(0, 135_000, Some(0), Some(2 * half), Some(0), Some(false))]
+        );
+        assert_eq!(
+            items(&disc, "00002"),
+            [(45_000, 90_000, None, None, None, None)]
+        );
+    }
+}

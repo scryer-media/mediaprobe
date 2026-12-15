@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    Chapter, DiscIndex, DiscIndexEntry, DiscMovieObject, DiscPlayItem, DiscSegment,
-    DiscStreamTable, DiscSubpath, DiscTableStream, DiscTitle, ProbeReport, ProbeStatus,
-    ProbeWarning, StreamKind,
+    Chapter, DiscExtensionEntry, DiscIndex, DiscIndexEntry, DiscMovieObject, DiscPlayItem,
+    DiscSegment, DiscStreamTable, DiscSubpath, DiscTableStream, DiscTitle, ProbeReport,
+    ProbeStatus, ProbeWarning, StreamKind,
 };
 
 use super::image::ImageError;
@@ -144,6 +144,9 @@ pub(super) fn playlist(data: &[u8], id: String) -> Result<DiscTitle> {
         title.play_items.push(DiscPlayItem {
             connection_condition: item[10] & 0x0f,
             stream_table,
+            in_time_45k: input,
+            out_time_45k: output,
+            ..Default::default()
         });
         starts.push(duration);
         duration += f64::from(output - input) / 45_000.0;
@@ -198,7 +201,56 @@ pub(super) fn playlist(data: &[u8], id: String) -> Result<DiscTitle> {
             );
         }
     }
+    // The layout rests on one reference, so extension data that does not
+    // fit its bounds is reported as unreadable and never fails the playlist.
+    match extension_data(data) {
+        Ok(entries) => title.extension_data = entries,
+        Err(_) => title.extension_data_unreadable = true,
+    }
     Ok(title)
+}
+
+/// The entries a playlist's ExtensionData block lists, by identifier.
+///
+/// The header's third address points at the block: its length, a data
+/// address, three padding bytes and an entry count, then twelve bytes per
+/// entry: two identifiers, where the entry's data starts counted from the
+/// block's length field, and how long it is. An address of zero is no
+/// block; an empty block lists nothing. What an entry holds is not read, so
+/// an unknown identifier is listed like any other. A header too short to
+/// hold the address, or a block, entry table or entry that runs past its
+/// bounds, is an error, which the caller reports as unreadable.
+fn extension_data(data: &[u8]) -> Result<Vec<DiscExtensionEntry>> {
+    let at = u32be(data, 16)? as usize;
+    if at == 0 {
+        return Ok(Vec::new());
+    }
+    let block = section(data, at)?;
+    if block.is_empty() {
+        return Ok(Vec::new());
+    }
+    let count = usize::from(bounded(block, 7, 1)?[0]);
+    let table = bounded(block, 8, count * 12)?;
+    let mut entries = Vec::with_capacity(count);
+    for entry in table.as_chunks::<12>().0 {
+        let start = u32be(entry, 4)? as usize;
+        let length = u32be(entry, 8)? as usize;
+        // The entry's data lies inside the block, whose offsets count the
+        // four-byte length field.
+        if start
+            .checked_add(length)
+            .is_none_or(|end| end > 4 + block.len())
+        {
+            return Err(ImageError::Malformed(
+                "Blu-ray extension entry outside its block",
+            ));
+        }
+        entries.push(DiscExtensionEntry {
+            id1: u16be(entry, 0)?,
+            id2: u16be(entry, 2)?,
+        });
+    }
+    Ok(entries)
 }
 
 /// The stream table of a play item, which starts at `at`; `None` when the
@@ -1084,6 +1136,8 @@ mod tests {
             .map(|(connection_condition, stream_table)| DiscPlayItem {
                 connection_condition,
                 stream_table,
+                out_time_45k: 45_000,
+                ..Default::default()
             })
         );
         assert_eq!(title.play_items.len(), title.segments.len());
@@ -1232,6 +1286,384 @@ mod tests {
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         let crowded: Vec<Vec<u8>> = (0..17).map(|_| subpath(5, &[sub_item(&many)])).collect();
         assert!(playlist(&mpls(&items, &crowded), "1".into()).is_err());
+    }
+
+    /// Two play items over the same clips and times, each with `tail`, and
+    /// the playlist's `subpaths`.
+    fn shared_timeline(id: &str, tail: &[u8], subpaths: &[Vec<u8>]) -> DiscTitle {
+        playlist(
+            &mpls(&[item("00001", 1, tail), item("00002", 1, tail)], subpaths),
+            id.into(),
+        )
+        .unwrap()
+    }
+    fn folded(mut titles: Vec<DiscTitle>) -> Vec<DiscTitle> {
+        super::super::deduplicate_titles(&mut titles);
+        titles
+    }
+    fn identities(titles: &[DiscTitle]) -> Vec<(&str, Vec<&str>)> {
+        titles
+            .iter()
+            .map(|title| {
+                (
+                    title.id.as_str(),
+                    title.aliases.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect()
+    }
+    /// One AC-3 track, and a table that offers TrueHD before that AC-3 track.
+    fn audio_tables() -> (Vec<u8>, Vec<u8>) {
+        let video = entry(&[1, 0x10, 0x11], &[0x1b, 0x61]);
+        let ac3 = entry(&[1, 0x11, 0x00], &[0x81, 0x61, b'e', b'n', b'g']);
+        let truehd = entry(&[1, 0x11, 0x01], &[0x83, 0x61, b'e', b'n', b'g']);
+        (
+            table([1, 1, 0, 0, 0, 0, 0], &[video.clone(), ac3.clone()]),
+            table([1, 2, 0, 0, 0, 0, 0], &[video, truehd, ac3]),
+        )
+    }
+
+    #[test]
+    fn playlists_with_one_timeline_and_the_same_tables_fold() {
+        let (single, _) = audio_tables();
+        let titles = folded(vec![
+            shared_timeline("00800", &single, &[]),
+            shared_timeline("00004", &single, &[]),
+        ]);
+        assert_eq!(identities(&titles), [("00004", vec!["00800"])]);
+        assert_eq!(titles[0].stream_tables.len(), 1);
+        assert_eq!(titles[0].stream_tables[0].audio.len(), 1);
+    }
+
+    #[test]
+    fn playlists_with_one_timeline_and_other_audio_stay_two_titles() {
+        let (single, both) = audio_tables();
+        let titles = folded(vec![
+            shared_timeline("00800", &both, &[]),
+            shared_timeline("00004", &single, &[]),
+        ]);
+        assert_eq!(identities(&titles), [("00004", vec![]), ("00800", vec![])]);
+        let audio = |title: &DiscTitle| {
+            title.stream_tables[0]
+                .audio
+                .iter()
+                .map(|stream| (stream.pid, stream.codec.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(audio(&titles[0]), [(Some(0x1100), Some("ac3".into()))]);
+        assert_eq!(
+            audio(&titles[1]),
+            [
+                (Some(0x1101), Some("truehd".into())),
+                (Some(0x1100), Some("ac3".into()))
+            ]
+        );
+        for title in &titles {
+            assert!(
+                title
+                    .play_items
+                    .iter()
+                    .all(|item| item.stream_table == Some(0))
+            );
+        }
+
+        // A difference in one play item's table is enough.
+        let mut mixed = shared_timeline("00800", &single, &[]);
+        mixed
+            .stream_tables
+            .push(shared_timeline("x", &both, &[]).stream_tables[0].clone());
+        mixed.play_items[1].stream_table = Some(1);
+        let titles = folded(vec![shared_timeline("00004", &single, &[]), mixed]);
+        assert_eq!(identities(&titles), [("00004", vec![]), ("00800", vec![])]);
+    }
+
+    #[test]
+    fn playlists_with_one_timeline_and_other_subpaths_stay_two_titles() {
+        let (single, _) = audio_tables();
+        let outside = |clip| subpath(5, &[sub_item(&[clip])]);
+        let titles = folded(vec![
+            shared_timeline("00001", &single, &[]),
+            shared_timeline("00002", &single, &[outside("00010")]),
+            shared_timeline("00003", &single, &[outside("00011")]),
+            shared_timeline("00004", &single, &[subpath(7, &[sub_item(&["00010"])])]),
+            shared_timeline("00005", &single, &[outside("00010")]),
+        ]);
+        assert_eq!(
+            identities(&titles),
+            [
+                ("00001", vec![]),
+                ("00002", vec!["00005"]),
+                ("00003", vec![]),
+                ("00004", vec![]),
+            ]
+        );
+        assert!(titles[0].subpaths.is_empty());
+        assert_eq!(titles[1].subpaths[0].clips, ["BDMV/STREAM/00010.M2TS"]);
+        assert_eq!(titles[2].subpaths[0].clips, ["BDMV/STREAM/00011.M2TS"]);
+        assert_eq!(titles[3].subpaths[0].kind, 7);
+    }
+
+    #[test]
+    fn any_other_difference_a_consumer_can_see_keeps_titles_apart() {
+        let (single, _) = audio_tables();
+        let base = shared_timeline("00001", &single, &[]);
+        type Change = (&'static str, fn(&mut DiscTitle));
+        let changes: [Change; 8] = [
+            ("angle count", |title| title.angle_count = 2),
+            ("join", |title| title.play_items[1].connection_condition = 5),
+            ("raw out time", |title| {
+                title.play_items[0].out_time_45k += 1
+            }),
+            ("secondary audio", |title| {
+                title.stream_tables[0].secondary_audio_count = 1
+            }),
+            ("language", |title| {
+                title.stream_tables[0].audio[0].language = Some("fra".into())
+            }),
+            ("chapters", |title| {
+                title.chapters.push(Chapter {
+                    id: "1".into(),
+                    start_seconds: 0.0,
+                    ..Default::default()
+                })
+            }),
+            ("extension data", |title| {
+                title
+                    .extension_data
+                    .push(DiscExtensionEntry { id1: 2, id2: 1 })
+            }),
+            ("unreadable extension data", |title| {
+                title.extension_data_unreadable = true
+            }),
+        ];
+        for (name, change) in changes {
+            let mut other = base.clone();
+            other.id = "00002".into();
+            change(&mut other);
+            let titles = folded(vec![base.clone(), other]);
+            assert_eq!(
+                identities(&titles),
+                [("00001", vec![]), ("00002", vec![])],
+                "{name}"
+            );
+        }
+    }
+
+    /// An ExtensionData block: its length, the data address and padding,
+    /// the count, the entries `(id1, id2, start, length)` and then `data`.
+    fn extension_block(count: u8, entries: &[(u16, u16, u32, u32)], data: &[u8]) -> Vec<u8> {
+        let mut block = vec![0; 7];
+        block.push(count);
+        for (id1, id2, start, length) in entries {
+            block.extend_from_slice(&id1.to_be_bytes());
+            block.extend_from_slice(&id2.to_be_bytes());
+            block.extend_from_slice(&start.to_be_bytes());
+            block.extend_from_slice(&length.to_be_bytes());
+        }
+        block.extend_from_slice(data);
+        let mut bytes = (block.len() as u32).to_be_bytes().to_vec();
+        bytes.extend(block);
+        bytes
+    }
+    /// `playlist` with `block` appended and named by the header.
+    fn with_extension(mut playlist: Vec<u8>, block: &[u8]) -> Vec<u8> {
+        let at = playlist.len() as u32;
+        playlist[16..20].copy_from_slice(&at.to_be_bytes());
+        playlist.extend_from_slice(block);
+        playlist
+    }
+    /// A block listing `ids`, each with four bytes of data after the table.
+    fn listing(ids: &[(u16, u16)]) -> Vec<u8> {
+        let table_end = 4 + 8 + 12 * ids.len() as u32;
+        let entries: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, (id1, id2))| (*id1, *id2, table_end + 4 * index as u32, 4))
+            .collect();
+        extension_block(ids.len() as u8, &entries, &vec![0xee; 4 * ids.len()])
+    }
+    fn plain() -> Vec<u8> {
+        mpls(&[item("00001", 1, &[])], &[])
+    }
+    /// The extension ids a playlist lists; its extension data is readable.
+    fn extension_ids(bytes: &[u8]) -> Vec<(u16, u16)> {
+        let title = playlist(bytes, "1".into()).unwrap();
+        assert!(!title.extension_data_unreadable);
+        title
+            .extension_data
+            .iter()
+            .map(|entry| (entry.id1, entry.id2))
+            .collect()
+    }
+    /// Asserts the playlist's extension data is reported as unreadable and
+    /// that it otherwise reads as it would with no extension data at all.
+    fn assert_unreadable(bytes: &[u8], case: &str) {
+        let title = playlist(bytes, "1".into()).unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert!(title.extension_data_unreadable, "{case}");
+        assert!(title.extension_data.is_empty(), "{case}");
+        let mut without = bytes.to_vec();
+        without[16..20].fill(0);
+        let mut expected = playlist(&without, "1".into()).unwrap();
+        expected.extension_data_unreadable = true;
+        assert_eq!(title, expected, "{case}");
+    }
+
+    #[test]
+    fn a_playlist_lists_its_extension_entries_known_or_not() {
+        assert_eq!(extension_ids(&plain()), []);
+        // Picture-in-picture, a stream table, subpaths, static metadata and
+        // identifiers no reference names, in the block's order with repeats.
+        let ids = [
+            (1, 1),
+            (2, 1),
+            (2, 2),
+            (3, 5),
+            (0xffff, 0x1234),
+            (0, 0),
+            (2, 1),
+        ];
+        assert_eq!(extension_ids(&with_extension(plain(), &listing(&ids))), ids);
+        // An empty block, and a block that lists nothing.
+        assert_eq!(
+            extension_ids(&with_extension(plain(), &0_u32.to_be_bytes())),
+            []
+        );
+        assert_eq!(extension_ids(&with_extension(plain(), &listing(&[]))), []);
+        // Entries without data, at the block's start or its very end.
+        let block = extension_block(2, &[(1, 1, 0, 0), (2, 2, 4 + 8 + 24, 0)], &[]);
+        assert_eq!(block.len(), 4 + 8 + 24);
+        assert_eq!(
+            extension_ids(&with_extension(plain(), &block)),
+            [(1, 1), (2, 2)]
+        );
+        // The most a count byte can declare.
+        let many: Vec<(u16, u16)> = (0..255).map(|id| (id, id + 1)).collect();
+        assert_eq!(
+            extension_ids(&with_extension(plain(), &listing(&many))),
+            many
+        );
+        // A header too short to hold the address cannot be read.
+        assert!(extension_data(&plain()[..19]).is_err());
+        assert!(extension_data(b"MPLS0200").is_err());
+    }
+
+    #[test]
+    fn extension_data_that_overruns_its_bounds_is_unreadable_not_fatal() {
+        let block = listing(&[(1, 1), (3, 5)]);
+        let whole = with_extension(plain(), &block);
+        assert_eq!(extension_ids(&whole), [(1, 1), (3, 5)]);
+        let start = plain().len();
+        // The file cut anywhere inside the block.
+        for cut in start..whole.len() {
+            assert_unreadable(&whole[..cut], &format!("cut at {cut}"));
+        }
+        // The block cut anywhere while its length still matches it: the
+        // count, the entry table or an entry's data no longer fit.
+        for length in 1..block.len() - 4 {
+            let mut cut = block[..4 + length].to_vec();
+            cut[..4].copy_from_slice(&(length as u32).to_be_bytes());
+            assert_unreadable(
+                &with_extension(plain(), &cut),
+                &format!("block of {length} bytes"),
+            );
+        }
+        for (name, broken) in [
+            (
+                "more entries than the table holds",
+                extension_block(255, &[(1, 1, 0, 0)], &[]),
+            ),
+            (
+                "data past the block",
+                // The block is 24 bytes with its length field.
+                extension_block(1, &[(1, 1, 24, 1)], &[]),
+            ),
+            (
+                "data at the largest start",
+                extension_block(1, &[(1, 1, u32::MAX, 0)], &[]),
+            ),
+            (
+                "data of the largest length",
+                extension_block(1, &[(1, 1, 20, u32::MAX)], &[]),
+            ),
+            (
+                "the largest start and length",
+                extension_block(1, &[(1, 1, u32::MAX, u32::MAX)], &[]),
+            ),
+        ] {
+            assert_unreadable(&with_extension(plain(), &broken), name);
+        }
+        // An address past the end of the file.
+        let mut beyond = plain();
+        beyond[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_unreadable(&beyond, "address past the file");
+        // A block whose length runs past the file.
+        let mut long = block.clone();
+        long[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_unreadable(&with_extension(plain(), &long), "block past the file");
+        // A playlist that cannot be read still fails for its own reasons.
+        let mut broken = with_extension(plain(), &long);
+        broken[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(playlist(&broken, "1".into()).is_err());
+    }
+
+    #[test]
+    fn a_play_item_reports_its_clock_sequence() {
+        let mut first = item("00001", 1, &[]);
+        let mut second = item("00002", 1, &[]);
+        // The clock id follows the two length bytes, the clip name and the
+        // flags.
+        first[2 + 11] = 0;
+        second[2 + 11] = 7;
+        let title = playlist(&mpls(&[first, second], &[]), "1".into()).unwrap();
+        assert_eq!(
+            title
+                .segments
+                .iter()
+                .map(|segment| segment.sequence_id)
+                .collect::<Vec<_>>(),
+            [Some(0), Some(7)]
+        );
+    }
+
+    #[test]
+    fn a_play_item_reports_its_raw_in_and_out_ticks() {
+        let mut first = item("00001", 1, &[]);
+        let mut second = item("00002", 1, &[]);
+        // IN and OUT follow the clock id; the second pair is the largest a
+        // playlist can hold.
+        first[2 + 12..2 + 16].copy_from_slice(&27_000_u32.to_be_bytes());
+        first[2 + 16..2 + 20].copy_from_slice(&135_001_u32.to_be_bytes());
+        second[2 + 12..2 + 16].copy_from_slice(&(u32::MAX - 1).to_be_bytes());
+        second[2 + 16..2 + 20].copy_from_slice(&u32::MAX.to_be_bytes());
+        let title = playlist(&mpls(&[first, second], &[]), "1".into()).unwrap();
+        assert_eq!(
+            title
+                .play_items
+                .iter()
+                .map(|item| (item.in_time_45k, item.out_time_45k))
+                .collect::<Vec<_>>(),
+            [(27_000, 135_001), (u32::MAX - 1, u32::MAX)]
+        );
+        // Navigation alone establishes no byte range.
+        assert!(
+            title
+                .play_items
+                .iter()
+                .all(|item| item.byte_offset.is_none()
+                    && item.byte_length.is_none()
+                    && item.program.is_none()
+                    && item.crosses_programs.is_none())
+        );
+
+        // A truncated item, or one whose OUT is not after its IN, fails the
+        // playlist rather than reporting a guess.
+        let mut short = item("00001", 1, &[]);
+        short.truncate(2 + 18);
+        short[..2].copy_from_slice(&18_u16.to_be_bytes());
+        assert!(playlist(&mpls(&[short], &[]), "1".into()).is_err());
+        let mut reversed = item("00001", 1, &[]);
+        reversed[2 + 12..2 + 16].copy_from_slice(&45_000_u32.to_be_bytes());
+        assert!(playlist(&mpls(&[reversed], &[]), "1".into()).is_err());
     }
 
     fn index_bytes(entries: &[[u8; 12]], count: u16) -> Vec<u8> {

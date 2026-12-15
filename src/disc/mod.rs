@@ -19,8 +19,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::{
-    ANALYSIS_REVISION, AnalysisDetails, DiscMetadata, DiscSegment, DiscSelection, DiscTitle,
-    ProbeReport, ProbeStatus, Provenance,
+    ANALYSIS_REVISION, AnalysisDetails, DiscMetadata, DiscPlayItem, DiscSegment, DiscSelection,
+    DiscStreamTable, DiscTitle, ProbeReport, ProbeStatus, Provenance,
 };
 
 use crate::source::{BoundedSource, Extent, ExtentSource, FileSource, MediaSource};
@@ -182,6 +182,8 @@ fn inspect_image(
     };
     let mut navigation_budget = NAVIGATION_BUDGET;
     let mut title_files: BTreeMap<String, Vec<(String, ImageFile)>> = BTreeMap::new();
+    // Each Blu-ray probe key's clip and the source packet its bytes start at.
+    let mut key_clips: BTreeMap<String, (String, u32)> = BTreeMap::new();
     if bluray {
         let mut clip_information =
             BTreeMap::<String, std::result::Result<clip_info::ClipInfo, ProbeReport>>::new();
@@ -190,6 +192,7 @@ fn inspect_image(
         let mut clip_inventory_budget = 32_768_usize;
         let mut clip_point_budget = 262_144_usize;
         let mut table_stream_budget = 262_144_usize;
+        let mut extension_entry_budget = 65_536_usize;
         if let Some(index) = image.files.get("BDMV/INDEX.BDMV") {
             let index = read_navigation(source, index, &mut navigation_budget)?;
             if index.get(..8) == Some(b"INDX0300") {
@@ -238,11 +241,15 @@ fn inspect_image(
                                 .sum(),
                         )
                         .ok_or(ImageError::Budget)?;
+                    extension_entry_budget = extension_entry_budget
+                        .checked_sub(title.extension_data.len())
+                        .ok_or(ImageError::Budget)?;
                     let mut files = Vec::new();
-                    for segment in &title.segments {
+                    for (index, segment) in title.segments.iter().enumerate() {
                         if let Some(file) = image.files.get(&segment.path) {
                             let mut referenced = file.clone();
                             let mut cache_key = segment.path.clone();
+                            let mut start_packet = 0;
                             let info_path = segment
                                 .path
                                 .replace("BDMV/STREAM/", "BDMV/CLIPINF/")
@@ -269,6 +276,19 @@ fn inspect_image(
                                     {
                                         (|| {
                                             let range = info.packet_range(segment)?;
+                                            // The range stays within the clip,
+                                            // which fits the file (checked above).
+                                            if let Some(item) = title.play_items.get_mut(index)
+                                                && let Some((program, crosses)) =
+                                                    info.programs_in(&range)
+                                            {
+                                                item.byte_offset =
+                                                    Some(u64::from(range.start) * 192);
+                                                item.byte_length =
+                                                    Some(u64::from(range.end - range.start) * 192);
+                                                item.program = Some(program);
+                                                item.crosses_programs = Some(crosses);
+                                            }
                                             let streams = info.streams_in(&range)?;
                                             let length = u64::from(range.end - range.start) * 192;
                                             referenced = ImageFile {
@@ -283,6 +303,7 @@ fn inspect_image(
                                                 "{}#{}-{}",
                                                 segment.path, range.start, range.end
                                             );
+                                            start_packet = range.start;
                                             Ok(streams)
                                         })()
                                         .map_err(|error| error_report(&error))
@@ -326,6 +347,9 @@ fn inspect_image(
                                     "CLPI is missing; the selected clock sequence and trim coverage could not be verified",
                                 );
                             }
+                            key_clips
+                                .entry(cache_key.clone())
+                                .or_insert_with(|| (segment.path.clone(), start_packet));
                             files.push((cache_key, referenced));
                         } else {
                             title.report.status = ProbeStatus::Malformed;
@@ -349,6 +373,21 @@ fn inspect_image(
                 }),
             }
         }
+        // Each clip information file was read once above, and its streams
+        // already counted against the clip inventory budget.
+        disc.clips = clip_information
+            .iter()
+            .filter_map(|(info_path, info)| {
+                Some(crate::DiscClip {
+                    path: info_path
+                        .replace("BDMV/CLIPINF/", "BDMV/STREAM/")
+                        .replace(".CLPI", ".M2TS"),
+                    programs: info.as_ref().ok()?.declared_programs(),
+                    // Filled once the titles' clips are inspected.
+                    pmt_order: Vec::new(),
+                })
+            })
+            .collect();
     } else if dvd {
         let vmg = read_navigation(
             source,
@@ -414,6 +453,7 @@ fn inspect_image(
     }
     let mut cache: BTreeMap<String, AnalysisDetails> = BTreeMap::new();
     let mut failed_clips: BTreeMap<String, (ProbeStatus, String)> = BTreeMap::new();
+    let mut pmt_orders: BTreeMap<String, (u32, Vec<u16>)> = BTreeMap::new();
     let mut selected_analysis = None;
     let mut resolved_title_id = None;
     let mapped = mapped_titles(&disc);
@@ -476,6 +516,7 @@ fn inspect_image(
                     );
                     break;
                 }
+                let mut pmt_order = Vec::new();
                 let probe = (|| {
                     let mut clip = ExtentSource::new(source, file.extents.clone())?;
                     if encrypted(&mut clip, bluray)? {
@@ -483,16 +524,26 @@ fn inspect_image(
                     }
                     clip.seek(SeekFrom::Start(0))?;
                     // Clips keep the file budgets, whatever the disc's are.
-                    crate::probe_bounded(
+                    crate::probe_bounded_reporting(
                         &mut clip,
                         if bluray { "m2ts" } else { "vob" },
                         &ProbeOptions::new().with_depth(profile),
+                        &mut pmt_order,
                     )
                     .map(|details| ClipProbe::Analyzed(Box::new(details)))
                 })();
                 let failure = match probe {
                     Ok(ClipProbe::Analyzed(details)) => {
                         cache.insert(key.clone(), *details);
+                        // Keep the table read nearest the clip's start.
+                        if let Some((path, start)) = key_clips.get(key)
+                            && !pmt_order.is_empty()
+                            && pmt_orders
+                                .get(path)
+                                .is_none_or(|(earliest, _)| start < earliest)
+                        {
+                            pmt_orders.insert(path.clone(), (*start, pmt_order));
+                        }
                         None
                     }
                     Ok(ClipProbe::Encrypted) => Some((
@@ -601,6 +652,11 @@ fn inspect_image(
     }
     if disc.automatic_selection {
         disc.selected_title_id = resolved_title_id;
+    }
+    for clip in &mut disc.clips {
+        if let Some((_, order)) = pmt_orders.remove(&clip.path) {
+            clip.pmt_order = order;
+        }
     }
     if let Some(selected) = &selected_analysis {
         report = selected.report.clone();
@@ -774,20 +830,59 @@ impl Hash for Timeline<'_> {
         }
     }
 }
+/// Whether two titles play the same thing in every way a consumer can see:
+/// the same clips with the same IN and OUT times, angles and clock sequences;
+/// per play item the same join, raw IN and OUT times and stream table; the
+/// same subpaths, angle count, chapters and extension data. Only then is one
+/// an alias of the other.
+fn same_playback(a: &DiscTitle, b: &DiscTitle) -> bool {
+    /// The stream table a play item uses; `Some(None)` for an index past the
+    /// title's tables, so it never matches an item without a table.
+    fn table<'t>(title: &'t DiscTitle, item: &DiscPlayItem) -> Option<Option<&'t DiscStreamTable>> {
+        item.stream_table
+            .map(|index| title.stream_tables.get(index as usize))
+    }
+    a.segments == b.segments
+        && a.angle_count == b.angle_count
+        && a.play_items.len() == b.play_items.len()
+        && a.play_items.iter().zip(&b.play_items).all(|(x, y)| {
+            x.connection_condition == y.connection_condition
+                && x.in_time_45k == y.in_time_45k
+                && x.out_time_45k == y.out_time_45k
+                && table(a, x) == table(b, y)
+        })
+        && a.subpaths == b.subpaths
+        && a.chapters == b.chapters
+        && a.extension_data == b.extension_data
+        && a.extension_data_unreadable == b.extension_data_unreadable
+}
 fn deduplicate_titles(titles: &mut Vec<DiscTitle>) {
     titles.sort_by_key(|title| numeric_id(&title.id));
-    // The first title with each timeline keeps it; later ones become its aliases.
-    let mut first_with: HashMap<Timeline<'_>, usize> = HashMap::with_capacity(titles.len());
+    // The first title that plays each thing keeps it; later ones that play
+    // the same become its aliases. Titles that share a timeline but differ in
+    // anything else stay separate.
+    let mut keepers: HashMap<Timeline<'_>, Vec<usize>> = HashMap::with_capacity(titles.len());
     let keeper: Vec<usize> = titles
         .iter()
         .enumerate()
         .map(|(index, title)| {
-            Timeline::new(&title.segments).map_or(index, |timeline| {
-                *first_with.entry(timeline).or_insert(index)
-            })
+            let Some(timeline) = Timeline::new(&title.segments) else {
+                return index;
+            };
+            let candidates = keepers.entry(timeline).or_default();
+            match candidates
+                .iter()
+                .find(|&&candidate| same_playback(&titles[candidate], title))
+            {
+                Some(&candidate) => candidate,
+                None => {
+                    candidates.push(index);
+                    index
+                }
+            }
         })
         .collect();
-    drop(first_with);
+    drop(keepers);
     let mut position = vec![0; titles.len()];
     let mut distinct: Vec<DiscTitle> = Vec::new();
     for (index, title) in titles.drain(..).enumerate() {
@@ -890,7 +985,7 @@ mod tests {
             if !title.segments.is_empty()
                 && let Some(previous) = distinct
                     .iter_mut()
-                    .find(|previous| previous.segments == title.segments)
+                    .find(|previous| same_playback(previous, &title))
             {
                 previous.aliases.push(title.id);
             } else {
@@ -918,6 +1013,29 @@ mod tests {
                         angle: next(2),
                         sequence_id: [None, Some(0), Some(1)][next(3) as usize],
                     })
+                    .collect::<Vec<_>>();
+                // Mostly the same tables, joins, subpaths and extension data,
+                // so shared timelines both fold and stay apart.
+                let tables = [
+                    DiscStreamTable::default(),
+                    DiscStreamTable {
+                        audio: vec![crate::DiscTableStream {
+                            pid: Some(0x1100),
+                            coding_type: 0x81,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ];
+                let stream_tables =
+                    vec![tables[0].clone(), tables[(next(4) == 0) as usize].clone()];
+                let play_items = segments
+                    .iter()
+                    .map(|_| DiscPlayItem {
+                        connection_condition: [1, 1, 1, 5][next(4) as usize],
+                        stream_table: [Some(0), Some(0), Some(1), None][next(4) as usize],
+                        ..Default::default()
+                    })
                     .collect();
                 DiscTitle {
                     // Repeated and non-numeric ids exercise the stable sort.
@@ -927,6 +1045,17 @@ mod tests {
                         _ => format!("{:05}", index),
                     },
                     segments,
+                    play_items,
+                    stream_tables,
+                    subpaths: (0..u32::from(next(5) == 0))
+                        .map(|_| crate::DiscSubpath {
+                            kind: 5,
+                            clips: vec![format!("BDMV/STREAM/{:05}.M2TS", next(2))],
+                        })
+                        .collect(),
+                    extension_data: (0..u32::from(next(5) == 0))
+                        .map(|_| crate::DiscExtensionEntry { id1: 1, id2: 1 })
+                        .collect(),
                     ..Default::default()
                 }
             })
