@@ -102,6 +102,23 @@ pub(crate) fn detect_audio_profile_from_probe_bytes(
     }
 }
 
+/// The profile names the payload parsers give a stream that carries
+/// object-based audio; [`object_audio`] maps them to the typed fact.
+pub(crate) const EAC3_ATMOS: &str = "Dolby Digital Plus + Dolby Atmos";
+pub(crate) const TRUEHD_ATMOS: &str = "Dolby TrueHD + Dolby Atmos";
+pub(crate) const DTS_X: &str = "DTS-HD MA + DTS:X";
+pub(crate) const DTS_X_IMAX: &str = "DTS-HD MA + DTS:X IMAX";
+
+/// The object-based audio a profile name from one of the payload parsers
+/// stands for.
+pub(crate) fn object_audio(profile: &str) -> Option<crate::ObjectAudio> {
+    match profile {
+        EAC3_ATMOS | TRUEHD_ATMOS => Some(crate::ObjectAudio::DolbyAtmos),
+        DTS_X | DTS_X_IMAX => Some(crate::ObjectAudio::DtsX),
+        _ => None,
+    }
+}
+
 pub(crate) fn merge_audio_profile(current: &mut Option<String>, candidate: Option<String>) {
     let Some(candidate) = candidate else {
         return;
@@ -173,7 +190,7 @@ fn detect_truehd_profile_samples(data: &[u8]) -> Option<String> {
             &mut profile,
             detect_truehd_profile_from_payload(&data[offset..data.len().min(offset + 64)]),
         );
-        if profile.as_deref() == Some("Dolby TrueHD + Dolby Atmos") {
+        if profile.as_deref() == Some(TRUEHD_ATMOS) {
             break;
         }
         cursor = offset + 4;
@@ -317,7 +334,7 @@ fn detect_eac3_profile_from_payload(data: &[u8]) -> Option<String> {
                 bits.skip_bits(7)?;
                 let atmos = bits.read_bit()? != 0;
                 if atmos {
-                    return Some("Dolby Digital Plus + Dolby Atmos".into());
+                    return Some(EAC3_ATMOS.into());
                 }
             } else {
                 bits.skip_bits(8)?;
@@ -363,7 +380,7 @@ fn detect_truehd_profile_from_payload(data: &[u8]) -> Option<String> {
     let substream_info = bits.read_bits(8)? as u8;
 
     if num_substreams == 4 && (substream_info >> 7) == 1 {
-        Some("Dolby TrueHD + Dolby Atmos".into())
+        Some(TRUEHD_ATMOS.into())
     } else {
         None
     }

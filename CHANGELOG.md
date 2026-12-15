@@ -3,6 +3,35 @@
 All notable changes to this project are documented in this file. Each heading
 is a released version.
 
+## 0.4.0 - 2026-12-15
+
+- **Breaking:** `StreamMetadata` has two new public fields, `picture_scan`
+  and `object_audio`, so code that builds it with a struct literal must set
+  them or end it with `..Default::default()`.
+- `StreamMetadata::picture_scan` (`PictureScan`) counts how the coded
+  pictures the probe already reads from an H.264, HEVC or MPEG-1/2 video
+  track are scanned: pictures read, progressive, interlaced, and
+  `undecided()`, with the first stated field order. H.264 is read from each
+  picture's slice header and picture timing SEI as FFmpeg's decoder flags a
+  frame interlaced, except that a field picture is always interlaced and a
+  two-field frame with no `ct_type` and no adaptive frame/field macroblocks
+  is undecided until a repeated field shows pulldown. HEVC is read from
+  picture timing SEI and the sequence's field and source flags; MPEG-2 from
+  each picture coding extension, so soft telecine is progressive.
+- `field_order` for those codecs follows the pictures when they settle it:
+  `progressive` when every picture read is progressive, the interlaced order
+  when some are interlaced and none progressive. Otherwise it stays what
+  the sequence header or container declares. An H.264 sequence that allows
+  field coding (`frame_mbs_only_flag` 0) but codes progressive frames now
+  reads `progressive`.
+- A disc title's `field_order` and `picture_scan` are merged over its
+  clips; clips that differ only in them no longer mark the title as
+  changing format.
+- `StreamMetadata::object_audio` (`ObjectAudio`) types the object-based
+  audio the payload parsers find: `DolbyAtmos` for E-AC-3 with joint object
+  coding and TrueHD with Atmos, `DtsX` for DTS:X and IMAX Enhanced DTS:X.
+  `None` when none was found or the payload was not read.
+
 ## 0.3.0 - 2026-12-15
 
 - **Breaking:** `DiscTitle` and `DiscMetadata` have new public fields, so

@@ -46,6 +46,7 @@ fn scuffle_read(nal: &[u8]) -> Result<Sps, String> {
                     Some(loc) => Some(narrow(loc.top_field)?),
                 },
                 field_seq: vui.field_seq_flag,
+                frame_field_info_present: vui.frame_field_info_present_flag,
                 timing: vui.vui_timing_info.as_ref().map(|timing| Timing {
                     num_units_in_tick: timing.num_units_in_tick.get(),
                     time_scale: timing.time_scale.get(),
@@ -874,6 +875,7 @@ fn a_built_sps_reads_every_field_the_crate_uses() {
                 matrix_coeffs: 9,
                 chroma_sample_loc_type_top_field: Some(2),
                 field_seq: false,
+                frame_field_info_present: false,
                 timing: Some(Timing {
                     num_units_in_tick: 1001,
                     time_scale: 48_000,

@@ -589,6 +589,7 @@ fn parse_video_stream(strh: &[u8], strf: &[u8]) -> RawTrack {
     }
 
     RawTrack {
+        picture_scan: Default::default(),
         metadata: crate::StreamMetadata {
             declared_frame_rate,
             ..Default::default()
@@ -663,6 +664,7 @@ fn parse_audio_stream(_strh: &[u8], strf: &[u8]) -> RawTrack {
         codec_private.as_deref(),
     );
     RawTrack {
+        picture_scan: Default::default(),
         metadata: crate::codec::audio_config::wave_format(strf),
         kind: TrackKind::Audio,
         codec_id,

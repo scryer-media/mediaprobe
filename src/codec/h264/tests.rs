@@ -757,6 +757,10 @@ fn a_full_sps_reads_every_field() {
                 num_units_in_tick: std::num::NonZeroU32::new(1001).expect("nonzero"),
                 time_scale: std::num::NonZeroU32::new(60000).expect("nonzero"),
             }),
+            log2_max_frame_num: sps.log2_max_frame_num,
+            separate_colour_plane_flag: false,
+            mb_adaptive_frame_field_flag: sps.mb_adaptive_frame_field_flag,
+            pic_timing: sps.pic_timing,
         }
     );
     assert_eq!(sps_dimensions(&sps), Some((320, 464)));
@@ -1042,6 +1046,19 @@ fn every_truncation_of_a_valid_sps_is_refused_or_complete() {
         let mut complete = false;
         for len in 0..=nal.len() {
             match parse_sps(&nal[..len]) {
+                // The picture timing layout after the VUI timing is optional:
+                // a cut that leaves it unread keeps the rest of the SPS.
+                Some(sps) if sps.pic_timing.is_none() && full.pic_timing.is_some() => {
+                    assert!(!complete, "cut at {len} lost the timing layout");
+                    assert_eq!(
+                        Sps {
+                            pic_timing: full.pic_timing,
+                            ..sps
+                        },
+                        full,
+                        "cut at {len}"
+                    );
+                }
                 Some(sps) => {
                     assert_eq!(sps, full, "cut at {len}");
                     complete = true;

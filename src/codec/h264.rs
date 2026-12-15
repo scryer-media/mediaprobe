@@ -6,7 +6,7 @@ mod sps;
 mod tests;
 
 pub(crate) use avcc::AvcConfig;
-pub(crate) use sps::Sps;
+pub(crate) use sps::{PicTimingLayout, Sps};
 
 use super::CodecInfo;
 use crate::scan;

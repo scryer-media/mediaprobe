@@ -509,13 +509,34 @@ pub struct StreamMetadata {
     pub pixel_format: Option<String>,
     /// Codec profile name (for example `High` or `Main 10`); `None` when unknown.
     pub profile: Option<String>,
+    /// The object-based audio the audio payload read carries: Dolby Atmos
+    /// in E-AC-3 (joint object coding) or TrueHD, or DTS:X (IMAX included)
+    /// in DTS-HD. `None` when none was found, which includes a track whose
+    /// payload was not read (an [`Identify`](crate::ProbeDepth::Identify)
+    /// probe, an encrypted track, or one whose frames the probe did not
+    /// reach) and every non-audio track.
+    pub object_audio: Option<ObjectAudio>,
     /// Codec level as the bitstream codes it; `None` when unknown.
     pub level: Option<u32>,
     /// Bits per picture sample; `None` when unknown.
     pub bit_depth: Option<i32>,
     /// `progressive`, `interlaced`, `top_first` or `bottom_first`; `None`
     /// when unknown.
+    ///
+    /// For H.264, HEVC and MPEG-1/2 video, the pictures read
+    /// ([`picture_scan`](Self::picture_scan)) overrule what the sequence
+    /// header or container declares when they settle it: `progressive` when
+    /// every picture read is a progressive frame, the interlaced order when
+    /// some are interlaced and none progressive. Otherwise, and when no
+    /// picture was read, this is the declared order. So an H.264 sequence
+    /// that allows field coding but codes progressive frames, and
+    /// soft-telecined MPEG-2, read `progressive`.
     pub field_order: Option<String>,
+    /// How the coded pictures the probe read are scanned, for H.264, HEVC
+    /// and MPEG-1/2 video; `None` when no picture was read. The probe reads
+    /// the pictures at the start of the track it already reads for other
+    /// facts (in Matroska, the first 16 video blocks), so this is a sample.
+    pub picture_scan: Option<PictureScan>,
     /// An explicit stereoscopic container declaration. False means not detected.
     pub is_3d: bool,
     /// Sample (pixel) aspect ratio; `None` when unknown or unspecified.
@@ -560,6 +581,57 @@ pub struct StreamMetadata {
     /// `©nam` in another. Values that are binary or not UTF-8 are left out.
     /// Empty when the container has none or the parser does not read them.
     pub tags: BTreeMap<String, String>,
+}
+
+/// Object-based audio a track carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ObjectAudio {
+    /// Dolby Atmos: E-AC-3 with joint object coding, or TrueHD with Atmos
+    /// substreams.
+    DolbyAtmos,
+    /// DTS:X, IMAX Enhanced DTS:X included, in a DTS-HD stream.
+    DtsX,
+}
+
+/// The scan of the coded pictures a probe read from one video track.
+///
+/// Each picture is progressive, interlaced, or undecided
+/// ([`undecided`](Self::undecided)): the bitstream left it open, or the
+/// picture could not be read. H.264 is read from each picture's slice
+/// header and picture timing SEI as FFmpeg's decoder flags a frame
+/// interlaced, except that a two-field frame (`pic_struct` 3 or 4) with no
+/// `ct_type` and no adaptive frame/field macroblocks is undecided, and
+/// counts as progressive once the track shows a repeated field (3:2
+/// pulldown). HEVC is read from picture timing SEI (`source_scan_type`,
+/// `pic_struct`), else the sequence's `field_seq_flag` and source flags.
+/// MPEG-2 is read from each picture coding extension: a frame with
+/// `progressive_frame` set is progressive whatever its repeated fields, so
+/// soft telecine is progressive; MPEG-1 and a progressive sequence are
+/// progressive.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct PictureScan {
+    /// Pictures read.
+    pub pictures: u32,
+    /// Pictures that are progressive frames.
+    pub progressive: u32,
+    /// Pictures that are fields, or frames of two interlaced fields.
+    pub interlaced: u32,
+    /// Whether the first interlaced picture that says shows its top field
+    /// first; `None` when none says.
+    pub top_field_first: Option<bool>,
+}
+
+impl PictureScan {
+    /// Pictures read that are neither progressive nor interlaced.
+    pub fn undecided(&self) -> u32 {
+        self.pictures
+            .saturating_sub(self.progressive)
+            .saturating_sub(self.interlaced)
+    }
 }
 
 /// Where a stream's [`id`](StreamMetadata::id) came from.

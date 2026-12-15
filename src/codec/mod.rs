@@ -17,6 +17,7 @@ pub(crate) mod mpeg_audio;
 pub(crate) mod mpeg_video;
 pub(crate) mod parameter_sets;
 pub(crate) mod picture_headers;
+pub(crate) mod picture_scan;
 pub(crate) mod sei;
 pub(crate) mod stream_probe;
 pub(crate) mod vp9;

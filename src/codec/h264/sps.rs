@@ -1,5 +1,5 @@
 //! H.264 sequence parameter set reader (Rec. ITU-T H.264 7.3.2.1.1 and
-//! E.1.1), read as far as the VUI timing information.
+//! E.1.1), read as far as the VUI's `pic_struct_present_flag`.
 //!
 //! Exp-Golomb values are at most 32 bits, the range the specification
 //! allows, so every value fits a `u32` and no arithmetic on one overflows.
@@ -28,6 +28,27 @@ pub(crate) struct Sps {
     pub color: Option<ColorConfig>,
     pub chroma_sample_loc_type_top_field: Option<u8>,
     pub timing: Option<Timing>,
+    /// `log2_max_frame_num_minus4 + 4`: the width of a slice's `frame_num`.
+    pub log2_max_frame_num: u8,
+    pub separate_colour_plane_flag: bool,
+    /// False when `frame_mbs_only_flag` is set.
+    pub mb_adaptive_frame_field_flag: bool,
+    /// What a picture timing SEI is read with; `None` when the SPS has no
+    /// VUI or its VUI ends, or is malformed, before `pic_struct_present_flag`.
+    pub pic_timing: Option<PicTimingLayout>,
+}
+
+/// The VUI fields after the timing information that a picture timing SEI
+/// (D.1.3) is laid out by.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct PicTimingLayout {
+    /// `cpb_removal_delay_length_minus1 + 1` and
+    /// `dpb_output_delay_length_minus1 + 1`, when NAL or VCL HRD parameters
+    /// are present (`CpbDpbDelaysPresentFlag`).
+    pub delays: Option<(u8, u8)>,
+    /// `time_offset_length` of the last HRD parameters, 0 without any.
+    pub time_offset_length: u8,
+    pub pic_struct_present_flag: bool,
 }
 
 /// Frame cropping offsets, in chroma sample units.
@@ -70,6 +91,7 @@ pub(crate) struct Timing {
 pub(crate) struct SpsExtension {
     pub chroma_format_idc: u8,
     pub bit_depth_luma_minus8: u8,
+    pub separate_colour_plane_flag: bool,
 }
 
 /// The profiles whose SPS carries chroma format, bit depth and scaling
@@ -128,7 +150,7 @@ impl Sps {
         };
         let chroma_format_idc = extension.map_or(1, |ext| ext.chroma_format_idc);
 
-        read_ue_max(&mut bits, 12)?; // log2_max_frame_num_minus4
+        let log2_max_frame_num = u8::try_from(read_ue_max(&mut bits, 12)? + 4).ok()?;
         match read_ue_max(&mut bits, 2)? {
             0 => {
                 read_ue_max(&mut bits, 12)?; // log2_max_pic_order_cnt_lsb_minus4
@@ -141,9 +163,7 @@ impl Sps {
         let pic_width_in_mbs_minus1 = read_ue_u32(&mut bits)?;
         let pic_height_in_map_units_minus1 = read_ue_u32(&mut bits)?;
         let frame_mbs_only_flag = bits.read_bit()? == 1;
-        if !frame_mbs_only_flag {
-            bits.skip_bits(1)?; // mb_adaptive_frame_field_flag
-        }
+        let mb_adaptive_frame_field_flag = !frame_mbs_only_flag && bits.read_bit()? == 1;
         bits.skip_bits(1)?; // direct_8x8_inference_flag
         let frame_crop = if bits.read_bit()? == 1 {
             Some(FrameCrop {
@@ -170,6 +190,10 @@ impl Sps {
             color: None,
             chroma_sample_loc_type_top_field: None,
             timing: None,
+            log2_max_frame_num,
+            separate_colour_plane_flag: extension.is_some_and(|ext| ext.separate_colour_plane_flag),
+            mb_adaptive_frame_field_flag,
+            pic_timing: None,
         };
         if bits.read_bit()? == 1 {
             sps.read_vui(&mut bits)?;
@@ -177,7 +201,9 @@ impl Sps {
         Some(sps)
     }
 
-    /// Reads the VUI parameters up to and including the timing information.
+    /// Reads the VUI parameters up to and including the timing information,
+    /// then, without failing the SPS, the fields after it up to
+    /// `pic_struct_present_flag`.
     fn read_vui(&mut self, bits: &mut BitReader<'_>) -> Option<()> {
         if bits.read_bit()? == 1 {
             let aspect_ratio_idc = read_u8(bits)?;
@@ -225,6 +251,7 @@ impl Sps {
                 time_scale: NonZeroU32::new(bits.read_bits(32)?)?,
             });
         }
+        self.pic_timing = read_pic_timing_layout(bits);
         Some(())
     }
 
@@ -240,9 +267,7 @@ impl Sps {
 /// high-profile SPS. The scaling lists are walked and not kept.
 pub(crate) fn read_extension(bits: &mut BitReader<'_>) -> Option<SpsExtension> {
     let chroma_format_idc = u8::try_from(read_ue_max(bits, 3)?).ok()?;
-    if chroma_format_idc == 3 {
-        bits.skip_bits(1)?; // separate_colour_plane_flag
-    }
+    let separate_colour_plane_flag = chroma_format_idc == 3 && bits.read_bit()? == 1;
     let bit_depth_luma_minus8 = u8::try_from(read_ue_max(bits, 6)?).ok()?;
     read_ue_max(bits, 6)?; // bit_depth_chroma_minus8
     bits.skip_bits(1)?; // qpprime_y_zero_transform_bypass_flag
@@ -257,7 +282,39 @@ pub(crate) fn read_extension(bits: &mut BitReader<'_>) -> Option<SpsExtension> {
     Some(SpsExtension {
         chroma_format_idc,
         bit_depth_luma_minus8,
+        separate_colour_plane_flag,
     })
+}
+
+/// Reads the VUI from `fixed_frame_rate_flag` to `pic_struct_present_flag`
+/// (E.1.1), walking any HRD parameters (E.1.2).
+fn read_pic_timing_layout(bits: &mut BitReader<'_>) -> Option<PicTimingLayout> {
+    bits.skip_bits(1)?; // fixed_frame_rate_flag
+    let mut layout = PicTimingLayout::default();
+    let mut hrd = false;
+    for _ in 0..2 {
+        // nal_hrd_parameters_present_flag, then vcl_hrd_parameters_present_flag
+        if bits.read_bit()? == 1 {
+            hrd = true;
+            let cpb_cnt = read_ue_max(bits, 31)? + 1;
+            bits.skip_bits(8)?; // bit_rate_scale, cpb_size_scale
+            for _ in 0..cpb_cnt {
+                read_ue(bits)?; // bit_rate_value_minus1
+                read_ue(bits)?; // cpb_size_value_minus1
+                bits.skip_bits(1)?; // cbr_flag
+            }
+            bits.skip_bits(5)?; // initial_cpb_removal_delay_length_minus1
+            let cpb = u8::try_from(bits.read_bits(5)? + 1).ok()?;
+            let dpb = u8::try_from(bits.read_bits(5)? + 1).ok()?;
+            layout.delays = Some((cpb, dpb));
+            layout.time_offset_length = u8::try_from(bits.read_bits(5)?).ok()?;
+        }
+    }
+    if hrd {
+        bits.skip_bits(1)?; // low_delay_hrd_flag
+    }
+    layout.pic_struct_present_flag = bits.read_bit()? == 1;
+    Some(layout)
 }
 
 /// Walks one `scaling_list()` of `size` entries. A `delta_scale` outside
