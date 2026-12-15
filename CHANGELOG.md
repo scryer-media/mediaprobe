@@ -3,8 +3,10 @@
 All notable changes to this project are documented in this file. Each heading
 is a released version.
 
-## 0.2.5 - 2026-12-09
+## 0.3.0 - 2026-12-15
 
+- **Breaking:** `DiscTitle` and `DiscMetadata` have new public fields, so
+  code that builds either with a struct literal must set them.
 - `DiscMetadata::clips` (`DiscClip`, `DiscClipProgram`, `DiscClipStream`)
   reports, once per disc, the streams each Blu-ray clip a title plays
   declares in its clip information: for each program, the source packet it
