@@ -168,6 +168,7 @@ fn make_simple_block(track_num: u8, relative_timestamp: i16, flags: u8, payload:
 
 fn audio_test_track(codec_name: &str, channels: Option<i32>) -> RawTrack {
     RawTrack {
+        picture_scan: Default::default(),
         metadata: Default::default(),
         kind: TrackKind::Audio,
         codec_id: format!("A_{}", codec_name.to_ascii_uppercase()),
@@ -683,6 +684,7 @@ fn track_entry_signals_keep_the_last_dovi_record_that_parses() {
 #[test]
 fn hdr10plus_confirmation_gate_short_circuits_dovi_hlg_and_non_hevc() {
     let hevc_track = RawTrack {
+        picture_scan: Default::default(),
         metadata: Default::default(),
         kind: TrackKind::Video,
         codec_id: "V_MPEGH/ISO/HEVC".into(),

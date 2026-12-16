@@ -120,10 +120,10 @@ pub(crate) fn detect_dts_profile_from_probe_bytes(
                         contains_aligned_syncword_shifted(tail, DTS_SYNCWORD_XLL_X_IMAX)
                     });
             if has_x_imax {
-                return Some("DTS-HD MA + DTS:X IMAX".into());
+                return Some(super::audio_profile::DTS_X_IMAX.into());
             }
             if has_x {
-                return Some("DTS-HD MA + DTS:X".into());
+                return Some(super::audio_profile::DTS_X.into());
             }
             return Some("DTS-HD MA".into());
         }

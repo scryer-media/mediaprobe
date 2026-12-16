@@ -43,6 +43,8 @@ pub(crate) struct RawTrack {
     /// in the video bitstream.
     pub has_hdr10plus: bool,
     pub metadata: crate::StreamMetadata,
+    /// The running count behind `metadata.picture_scan`.
+    pub picture_scan: crate::codec::picture_scan::ScanState,
 }
 
 impl RawTrack {

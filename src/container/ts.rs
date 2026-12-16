@@ -521,6 +521,7 @@ fn build_track(es: &EsEntry, class: &StreamClass) -> RawTrack {
         .flatten();
 
     RawTrack {
+        picture_scan: Default::default(),
         metadata: crate::StreamMetadata {
             id: Some(es.pid.to_string()),
             program_id: Some(u32::from(es.program_id)),

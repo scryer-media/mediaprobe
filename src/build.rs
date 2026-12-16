@@ -189,6 +189,10 @@ fn enrich_video(track: &mut RawTrack, report: &mut crate::ProbeReport) {
 }
 
 fn enrich_audio(track: &mut RawTrack) {
+    track.metadata.object_audio = track
+        .audio_profile
+        .as_deref()
+        .and_then(crate::codec::audio_profile::object_audio);
     track.metadata.profile = track.audio_profile.take().or(track.metadata.profile.take());
     if let Some((format, depth)) = track
         .codec_name
@@ -225,7 +229,17 @@ fn enrich_audio(track: &mut RawTrack) {
 
 /// The published stream for an enriched track, taking its fields by value.
 fn stream_detail(track: RawTrack) -> StreamDetail {
-    let metadata: StreamMetadata = track.metadata;
+    let mut metadata: StreamMetadata = track.metadata;
+    // What the pictures read show overrules what was declared, when they
+    // settle it.
+    metadata.picture_scan = track.picture_scan.counts();
+    if let Some(order) = metadata
+        .picture_scan
+        .as_ref()
+        .and_then(crate::codec::picture_scan::field_order)
+    {
+        metadata.field_order = Some(order.into());
+    }
     StreamDetail {
         kind: match track.kind {
             TrackKind::Video => StreamKind::Video,
@@ -414,6 +428,7 @@ mod tests {
             num_chapters: Some(0),
             tracks: vec![
                 RawTrack {
+                    picture_scan: Default::default(),
                     metadata: Default::default(),
                     kind: TrackKind::Video,
                     codec_id: "V_MPEG4/ISO/AVC".into(),
@@ -432,6 +447,7 @@ mod tests {
                     has_hdr10plus: false,
                 },
                 RawTrack {
+                    picture_scan: Default::default(),
                     metadata: Default::default(),
                     kind: TrackKind::Audio,
                     codec_id: "A_AAC".into(),
@@ -450,6 +466,7 @@ mod tests {
                     has_hdr10plus: false,
                 },
                 RawTrack {
+                    picture_scan: Default::default(),
                     metadata: crate::StreamMetadata {
                         disposition: crate::StreamDisposition {
                             default: Some(true),
@@ -669,8 +686,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn object_audio_follows_the_payload_parsers_profile() {
+        use crate::codec::audio_profile::{DTS_X, DTS_X_IMAX, EAC3_ATMOS, TRUEHD_ATMOS};
+        for (codec, profile, expected) in [
+            (
+                "eac3",
+                Some(EAC3_ATMOS),
+                Some(crate::ObjectAudio::DolbyAtmos),
+            ),
+            (
+                "truehd",
+                Some(TRUEHD_ATMOS),
+                Some(crate::ObjectAudio::DolbyAtmos),
+            ),
+            ("dts", Some(DTS_X), Some(crate::ObjectAudio::DtsX)),
+            ("dts", Some(DTS_X_IMAX), Some(crate::ObjectAudio::DtsX)),
+            ("dts", Some("DTS-HD MA"), None),
+            ("eac3", None, None),
+        ] {
+            let mut track = test_track(TrackKind::Audio, codec);
+            track.audio_profile = profile.map(str::to_string);
+            enrich_audio(&mut track);
+            assert_eq!(track.metadata.object_audio, expected, "{profile:?}");
+            assert_eq!(track.metadata.profile.as_deref(), profile);
+        }
+        // A container's own profile name is not the payload's.
+        let mut track = test_track(TrackKind::Audio, "eac3");
+        track.metadata.profile = Some(EAC3_ATMOS.into());
+        enrich_audio(&mut track);
+        assert_eq!(track.metadata.object_audio, None);
+    }
+
     fn test_track(kind: TrackKind, codec_name: &str) -> RawTrack {
         RawTrack {
+            picture_scan: Default::default(),
             metadata: Default::default(),
             kind,
             codec_id: codec_name.to_owned(),
@@ -707,6 +757,7 @@ mod tests {
     #[test]
     fn detect_hdr_dolby_vision() {
         let track = RawTrack {
+            picture_scan: Default::default(),
             metadata: Default::default(),
             kind: TrackKind::Video,
             codec_id: "V_MPEGH/ISO/HEVC".into(),
@@ -731,6 +782,7 @@ mod tests {
     #[test]
     fn detect_hdr_hdr10() {
         let track = RawTrack {
+            picture_scan: Default::default(),
             metadata: Default::default(),
             kind: TrackKind::Video,
             codec_id: "hvc1".into(),
@@ -762,6 +814,7 @@ mod tests {
     #[test]
     fn detect_hdr_hdr10plus() {
         let track = RawTrack {
+            picture_scan: Default::default(),
             metadata: Default::default(),
             kind: TrackKind::Video,
             codec_id: "hvc1".into(),
@@ -785,6 +838,7 @@ mod tests {
     #[test]
     fn detect_hdr_hlg() {
         let track = RawTrack {
+            picture_scan: Default::default(),
             metadata: Default::default(),
             kind: TrackKind::Video,
             codec_id: "hvc1".into(),
@@ -808,6 +862,7 @@ mod tests {
     #[test]
     fn detect_hdr_sdr() {
         let track = RawTrack {
+            picture_scan: Default::default(),
             metadata: Default::default(),
             kind: TrackKind::Video,
             codec_id: "avc1".into(),

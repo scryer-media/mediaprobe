@@ -850,6 +850,7 @@ fn parse_mkv_track_entry(payload: &[u8]) -> Result<ParsedMkvTrack, UnreportedMkv
             .and_then(parse_ebml_uint)
             .filter(|uid| *uid != 0),
         raw: RawTrack {
+            picture_scan: Default::default(),
             metadata,
             kind,
             codec_id,

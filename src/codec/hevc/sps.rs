@@ -72,6 +72,9 @@ pub(crate) struct Vui {
     /// `chroma_sample_loc_type_top_field`, when present.
     pub(crate) chroma_sample_loc_type_top_field: Option<u32>,
     pub(crate) field_seq: bool,
+    /// `frame_field_info_present_flag`: picture timing SEI messages carry
+    /// `pic_struct` and `source_scan_type`.
+    pub(crate) frame_field_info_present: bool,
     pub(crate) timing: Option<Timing>,
 }
 
@@ -558,6 +561,7 @@ fn vui_parameters(bits: &mut BitReader<'_>, sps: &VuiContext) -> Option<Vui> {
         matrix_coeffs: 2,
         chroma_sample_loc_type_top_field: None,
         field_seq: false,
+        frame_field_info_present: false,
         timing: None,
     };
 
@@ -603,6 +607,7 @@ fn vui_parameters(bits: &mut BitReader<'_>, sps: &VuiContext) -> Option<Vui> {
         return None;
     }
     let frame_field_info_present = flag(bits)?;
+    vui.frame_field_info_present = frame_field_info_present;
     if !frame_field_info_present
         && (vui.field_seq || (sps.profile.progressive_source && sps.profile.interlaced_source))
     {

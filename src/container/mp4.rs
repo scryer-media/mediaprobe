@@ -921,6 +921,7 @@ fn build_mp4_tracks(
         }
 
         let mut raw = RawTrack {
+            picture_scan: Default::default(),
             metadata: meta.map(|meta| meta.details.clone()).unwrap_or_default(),
             kind,
             codec_id: meta
@@ -1090,6 +1091,7 @@ fn append_metadata_only_tracks(
         tracks.push(ParsedMp4Track {
             track_id: Some(track_id),
             raw: RawTrack {
+                picture_scan: Default::default(),
                 metadata: details,
                 kind: TrackKind::Subtitle,
                 codec_name: normalize_codec_name(&codec_id),

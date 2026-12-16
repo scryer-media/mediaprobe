@@ -586,7 +586,8 @@ fn inspect_image(
                     ),
                 );
             }
-            if let Some(first) = &first {
+            if let Some(first) = &mut first {
+                merge_field_orders(first, analysis);
                 if !same_stream_formats(first, analysis) {
                     title.report.status = ProbeStatus::Unsupported;
                     warning(
@@ -740,6 +741,36 @@ fn encrypted(source: &mut dyn MediaSource, bluray: bool) -> Result<bool, ProbeEr
     }
     Ok(false)
 }
+/// A title's field order and picture scan per stream, over its clips: what
+/// the pictures of one clip show does not hold for the next, so the order
+/// is interlaced when any clip is, progressive only when every clip is, and
+/// unknown otherwise, and the pictures of every clip are counted.
+fn merge_field_orders(title: &mut AnalysisDetails, clip: &AnalysisDetails) {
+    for (stream, other) in title.streams.iter_mut().zip(&clip.streams) {
+        if let Some(other) = other.metadata.picture_scan {
+            let scan = stream.metadata.picture_scan.get_or_insert_default();
+            scan.pictures = scan.pictures.saturating_add(other.pictures);
+            scan.progressive = scan.progressive.saturating_add(other.progressive);
+            scan.interlaced = scan.interlaced.saturating_add(other.interlaced);
+            scan.top_field_first = scan.top_field_first.or(other.top_field_first);
+        }
+        let order = &mut stream.metadata.field_order;
+        let other = &other.metadata.field_order;
+        let interlaced =
+            |order: &Option<String>| order.as_deref().is_some_and(|order| order != "progressive");
+        if interlaced(order) {
+            continue;
+        }
+        if interlaced(other) || order != other {
+            *order = if interlaced(other) {
+                other.clone()
+            } else {
+                None
+            };
+        }
+    }
+}
+
 fn same_stream_formats(a: &AnalysisDetails, b: &AnalysisDetails) -> bool {
     a.streams.len() == b.streams.len()
         && a.streams.iter().zip(&b.streams).all(|(a, b)| {
@@ -753,7 +784,6 @@ fn same_stream_formats(a: &AnalysisDetails, b: &AnalysisDetails) -> bool {
                 && a.metadata.level == b.metadata.level
                 && a.metadata.bit_depth == b.metadata.bit_depth
                 && a.metadata.pixel_format == b.metadata.pixel_format
-                && a.metadata.field_order == b.metadata.field_order
                 && a.metadata.display_aspect_ratio == b.metadata.display_aspect_ratio
                 && a.metadata.sample_aspect_ratio == b.metadata.sample_aspect_ratio
                 && a.metadata.rotation_degrees == b.metadata.rotation_degrees
@@ -927,6 +957,56 @@ fn select_title(disc: &mut DiscMetadata) {
 mod tests {
     use super::*;
     use crate::DiscSegment;
+    #[test]
+    fn a_title_is_interlaced_when_any_clip_is_and_progressive_when_every_clip_is() {
+        let clip = |orders: &[Option<&str>]| AnalysisDetails {
+            streams: orders
+                .iter()
+                .map(|order| {
+                    let mut stream = crate::StreamDetail::default();
+                    stream.metadata.field_order = order.map(str::to_string);
+                    stream
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let progressive = Some("progressive");
+        let mut title = clip(&[progressive, progressive, Some("top_first"), None]);
+        let other = clip(&[progressive, None, progressive, Some("bottom_first")]);
+        merge_field_orders(&mut title, &other);
+        let orders: Vec<_> = title
+            .streams
+            .iter()
+            .map(|stream| stream.metadata.field_order.as_deref())
+            .collect();
+        assert_eq!(
+            orders,
+            [progressive, None, Some("top_first"), Some("bottom_first")]
+        );
+        let mut first = clip(&[None]);
+        first.streams[0].metadata.picture_scan = Some(crate::PictureScan {
+            pictures: 3,
+            progressive: 2,
+            ..Default::default()
+        });
+        let mut second = first.clone();
+        second.streams[0].metadata.picture_scan = Some(crate::PictureScan {
+            pictures: 3,
+            progressive: 1,
+            interlaced: 1,
+            top_field_first: Some(false),
+        });
+        merge_field_orders(&mut first, &second);
+        let merged = first.streams[0].metadata.picture_scan.unwrap();
+        assert_eq!(
+            (merged.pictures, merged.progressive, merged.interlaced),
+            (6, 3, 1)
+        );
+        assert_eq!(merged.top_field_first, Some(false));
+        // The scan is not a format: clips that differ in it stay one title.
+        assert!(same_stream_formats(&title, &other));
+    }
+
     fn title(id: &str, seconds: f64, clip: &str) -> DiscTitle {
         DiscTitle {
             id: id.into(),

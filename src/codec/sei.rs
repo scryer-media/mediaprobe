@@ -1,5 +1,6 @@
 //! Bounded SEI and MPEG user-data inventory; no picture or caption decoding.
 use crate::Codec;
+use crate::codec::picture_scan::{self, Access};
 use crate::raw::RawTrack;
 use crate::warning;
 use crate::{
@@ -168,6 +169,7 @@ fn sei(
     track: &mut RawTrack,
     report: &mut ProbeReport,
     services: &mut Vec<CaptionService>,
+    access: &mut Access,
 ) {
     if nal.len() > 64 * 1024 {
         incomplete(track, report, true);
@@ -207,6 +209,7 @@ fn sei(
         };
         let message = &bytes[at..end];
         match kind {
+            1 => picture_scan::pic_timing(message, access),
             4 => t35(message, track, report, services),
             137 if message.len() == 24 => {
                 let word = |at| u16::from_be_bytes([message[at], message[at + 1]]);
@@ -249,10 +252,12 @@ fn nal(
     track: &mut RawTrack,
     report: &mut ProbeReport,
     services: &mut Vec<CaptionService>,
+    access: &mut Access,
 ) {
+    picture_scan::unit(data, track, access);
     match track.codec_name {
         Some(Codec::H264) if data.first().is_some_and(|byte| byte & 0x9f == 6) => {
-            sei(data, 1, track, report, services)
+            sei(data, 1, track, report, services, access)
         }
         Some(Codec::Hevc)
             if data.len() >= 2
@@ -260,7 +265,7 @@ fn nal(
                 && data[1] & 7 != 0
                 && matches!((data[0] >> 1) & 63, 39 | 40) =>
         {
-            sei(data, 2, track, report, services)
+            sei(data, 2, track, report, services, access)
         }
         Some(Codec::Mpeg1Video | Codec::Mpeg2Video)
             if data.starts_with(&[0xb2, b'G', b'A', b'9', b'4']) =>
@@ -278,12 +283,26 @@ fn mark_hdr10plus_examined(track: &mut RawTrack) {
     }
 }
 
+/// Walks the NAL units of one length-prefixed picture.
 pub(crate) fn length_prefixed(
     data: &[u8],
     length_size: usize,
     track: &mut RawTrack,
     report: &mut ProbeReport,
     services: &mut Vec<CaptionService>,
+) {
+    let mut access = Access::default();
+    length_prefixed_units(data, length_size, track, report, services, &mut access);
+    picture_scan::finish(track, &access);
+}
+
+fn length_prefixed_units(
+    data: &[u8],
+    length_size: usize,
+    track: &mut RawTrack,
+    report: &mut ProbeReport,
+    services: &mut Vec<CaptionService>,
+    access: &mut Access,
 ) {
     if !(1..=4).contains(&length_size) {
         incomplete(track, report, false);
@@ -311,7 +330,7 @@ pub(crate) fn length_prefixed(
             incomplete(track, report, false);
             return;
         };
-        nal(&data[at..end], track, report, services);
+        nal(&data[at..end], track, report, services, access);
         at = end;
     }
     if at < data.len() {
@@ -319,11 +338,24 @@ pub(crate) fn length_prefixed(
     }
 }
 
+/// Walks the start-code units of one picture.
 pub(crate) fn annex_b(
     data: &[u8],
     track: &mut RawTrack,
     report: &mut ProbeReport,
     services: &mut Vec<CaptionService>,
+) {
+    let mut access = Access::default();
+    annex_b_units(data, track, report, services, &mut access);
+    picture_scan::finish(track, &access);
+}
+
+fn annex_b_units(
+    data: &[u8],
+    track: &mut RawTrack,
+    report: &mut ProbeReport,
+    services: &mut Vec<CaptionService>,
+    access: &mut Access,
 ) {
     mark_hdr10plus_examined(track);
     let mut start = None;
@@ -331,7 +363,7 @@ pub(crate) fn annex_b(
     let mut cursor = 0;
     while let Some(at) = crate::scan::find_start_code_prefix(data, cursor) {
         if let Some(start) = start {
-            nal(&data[start..at], track, report, services);
+            nal(&data[start..at], track, report, services, access);
         }
         cursor = at + 3;
         start = Some(cursor);
@@ -342,7 +374,7 @@ pub(crate) fn annex_b(
         }
     }
     if let Some(start) = start {
-        nal(&data[start..], track, report, services);
+        nal(&data[start..], track, report, services, access);
     }
 }
 
@@ -384,12 +416,13 @@ mod tests {
             services: &mut Vec<CaptionService>,
         ) {
             mark_hdr10plus_examined(track);
+            let mut access = Access::default();
             let mut start = None;
             let mut count = 0;
             for (at, bytes) in data.windows(3).enumerate() {
                 if bytes == [0, 0, 1] {
                     if let Some(start) = start {
-                        nal(&data[start..at], track, report, services);
+                        nal(&data[start..at], track, report, services, &mut access);
                     }
                     start = Some(at + 3);
                     count += 1;
@@ -400,7 +433,7 @@ mod tests {
                 }
             }
             if let Some(start) = start {
-                nal(&data[start..], track, report, services);
+                nal(&data[start..], track, report, services, &mut access);
             }
         }
         for codec in ["h264", "hevc", "mpeg2video"] {
