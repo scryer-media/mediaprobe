@@ -1247,9 +1247,12 @@ mod tests {
         fields.iter().flat_map(|f| f.to_be_bytes()).collect()
     }
 
+    /// One expected packet of [`fragmented_movie`].
+    type ExpectedPacket = (u32, u64, i64, i64, u64, bool, u64, u64);
+
     /// A fragmented movie: two empty tracks with fragment defaults, then
     /// two fragments. Returns the file and the packets it holds.
-    fn fragmented_movie() -> (Vec<u8>, Vec<(u32, u64, i64, i64, u64, bool, u64, u64)>) {
+    fn fragmented_movie() -> (Vec<u8>, Vec<ExpectedPacket>) {
         let empty = |id| Track {
             id,
             timescale: 1000,
