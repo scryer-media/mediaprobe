@@ -8,6 +8,7 @@ mod boxes;
 mod chapters;
 mod covers;
 mod moov;
+pub(crate) mod packets;
 mod samples;
 mod tables;
 mod timing;
