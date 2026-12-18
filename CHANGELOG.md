@@ -3,6 +3,24 @@
 All notable changes to this project are documented in this file. Each heading
 is a released version.
 
+## 0.4.1 - 2026-12-18
+
+- `packets` reads the sample index of an MP4 or QuickTime file and yields
+  one `Packet` per sample in file order: its stream, decode and
+  presentation timestamps, duration, key flag and where its bytes are.
+  Payloads are read on request with `Packets::read_data`. It is held to the
+  limits in `PacketOptions`, which bound memory, not to the probe's read
+  budget. Edit lists are reported with each `PacketStream` and are not
+  applied.
+- `PacketIndex` builds the same packets from `ftyp` and `moov` bytes already
+  in hand, with no source to read.
+- `PacketPush` takes the file's bytes as they are fed and hands each
+  packet's bytes on through `PushEvent`, forward only. It also reads a
+  fragmented movie, each `moof` in memory within the same limit.
+- Failures are `PacketError`, with stable reason codes in `packet_errors`.
+  Content that is not MP4 or QuickTime is refused with
+  `PACKETS_UNSUPPORTED_FORMAT`.
+
 ## 0.4.0 - 2026-12-15
 
 - **Breaking:** `StreamMetadata` has two new public fields, `picture_scan`
