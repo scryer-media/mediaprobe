@@ -24,6 +24,14 @@ is a released version.
   encrypted or oversized input `unreadable`. A read is bounded to 512 MiB,
   256 pages, 512 buttons a page, 4096 by 4096 pixels an image and 64 MiB
   held for one menu. Available with `probe`.
+- `read_disc_menu` and `read_disc_menu_in` read a DVD's menus too: each menu
+  program chain whose first cell shows a highlight is a page, with its
+  buttons' places, highlight colours and the `MenuTarget`s their commands
+  lead to, the first complete subpicture unit and the chain's palette, and
+  the language unit of the caller's menu language when a domain has one. A
+  link to a chain without cells leads where its pre-commands lead. The
+  64 MiB a menu may hold covers a DVD's chains as well, and the buttons of
+  one menu take at most 1,048,576 command steps between them.
 
 ## 0.4.1 - 2026-12-18
 
