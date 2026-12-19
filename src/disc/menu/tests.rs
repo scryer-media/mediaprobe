@@ -535,7 +535,7 @@ fn malformed_and_oversized_menus_stay_within_bounds() {
         .collect();
     let mut files = menu_disc();
     files[3].1 = noise.clone();
-    assert_ne!(read(&files).status, DiscMenuStatus::Available);
+    assert_eq!(read(&files).status, DiscMenuStatus::Unreadable);
     files[1].1 = noise;
     assert_eq!(read(&files).status, DiscMenuStatus::Unreadable);
 }
@@ -553,4 +553,23 @@ fn run_length_codes_decode_as_the_specification_lays_them_out() {
     assert_eq!(run_length_decode(&coded, 75), None);
     assert_eq!(run_length_decode(&coded, 73), None);
     assert_eq!(run_length_decode(&[0], 1), None);
+}
+
+#[test]
+fn scrambled_clips_are_unreadable_and_clips_without_graphics_are_no_menu() {
+    // An aligned unit whose extra header marks it encrypted, the rest of
+    // its packets scrambled past their first bytes.
+    let mut files = menu_disc();
+    let scrambled = &mut files[3].1;
+    scrambled[0] |= 0xc0;
+    for packet in scrambled.chunks_mut(192).skip(1).take(31) {
+        for (at, byte) in packet.iter_mut().enumerate() {
+            *byte = (at as u8).wrapping_mul(37) ^ 0x5a;
+        }
+    }
+    assert_eq!(read(&files).status, DiscMenuStatus::Unreadable);
+    // A clip that is a transport stream with no interactive graphics.
+    let mut files = menu_disc();
+    files[3].1 = clip(0x1011, &menu_segments());
+    assert_eq!(read(&files).status, DiscMenuStatus::None);
 }

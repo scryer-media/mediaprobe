@@ -1611,6 +1611,9 @@ fn parse_pts_bytes(data: &[u8]) -> Option<u64> {
 /// `pids` to `each`, in file order, until `each` returns `false`, the stream
 /// ends or `limit` bytes of it have been read. The packet layout (188, 192
 /// or 204 bytes) is detected as the probe detects it.
+///
+/// A stream that loses packet sync before its end and cannot regain it is
+/// malformed: it is no transport stream, or it is scrambled.
 pub(crate) fn each_packet(
     source: &mut dyn crate::source::MediaSource,
     pids: std::ops::RangeInclusive<u16>,
@@ -1627,7 +1630,16 @@ pub(crate) fn each_packet(
     let mut raw = vec![0; layout.raw_packet_size];
     let mut packet = [0; TS_PACKET_SIZE];
     let mut read = 0_u64;
-    while read < limit && read_ts_packet(&mut file, layout, &mut raw, &mut packet)? {
+    while read < limit {
+        if !read_ts_packet(&mut file, layout, &mut raw, &mut packet)? {
+            let at = file.stream_position().map_err(ProbeError::from)?;
+            if file_size.saturating_sub(at) >= layout.raw_packet_size as u64 {
+                return Err(ProbeError::Malformed(
+                    "transport stream lost packet sync".into(),
+                ));
+            }
+            break;
+        }
         read += layout.raw_packet_size as u64;
         let pid = ts_pid(&packet);
         if pids.contains(&pid) && !each(pid, &packet) {

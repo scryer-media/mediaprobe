@@ -729,8 +729,11 @@ fn encrypted(source: &mut dyn MediaSource, bluray: bool) -> Result<bool, ProbeEr
     let mut bytes = vec![0; length];
     source.read_exact(&mut bytes)?;
     if bluray {
+        // A scrambled transport packet, or an aligned unit whose extra
+        // header's copy permission indicator marks it encrypted: AACS
+        // leaves only the unit's first 16 bytes clear.
         for packet in bytes.as_chunks::<192>().0 {
-            if packet[4] == 0x47 && packet[7] & 0xc0 != 0 {
+            if packet[4] == 0x47 && (packet[7] & 0xc0 != 0 || packet[0] & 0xc0 != 0) {
                 return Ok(true);
             }
         }
