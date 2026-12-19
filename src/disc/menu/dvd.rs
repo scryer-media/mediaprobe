@@ -12,7 +12,11 @@
 //! Each button's command is resolved without running it: a jump or link
 //! to a title, a chapter or a menu program chain is named, and a target the
 //! disc reaches only through a comparison or a register is marked
-//! `computed`.
+//! `computed`. A link to a menu program chain that shows no page, one with
+//! no cells that only runs commands, leads where its pre-commands lead: the
+//! first of them that jumps or links, as a player runs them in order before
+//! a chain's cells (libdvdnav `vm_play`, `process_command`), marked
+//! `computed` when a comparison came first.
 //!
 //! The layouts follow libdvdread and libdvdnav as behaviour references; no
 //! code is copied.
@@ -40,8 +44,11 @@
 //!   (`decoder.c`): the command type in the top three bits, a jump or link
 //!   by bit 60, the link and jump operands of `eval_link_instruction`,
 //!   `eval_jump_instruction` and `eval_link_subins`, and the link subset
-//!   codes of `link_cmd_t` (`decoder.h`).
+//!   codes of `link_cmd_t` (`decoder.h`). A chain's pre-commands are its
+//!   `pgc_command_tbl_t` at `command_tbl_offset` (0xe4), whose `Goto` line
+//!   counts from 1 (`ifoRead_PGC_COMMAND_TBL`, `vmEval_CMD`).
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 
@@ -54,6 +61,14 @@ use crate::{
     DiscMenu, DiscMenuStatus, MenuBackground, MenuButton, MenuColours, MenuHighlight, MenuPage,
     MenuProgramChain, MenuRect, MenuSubpicture, MenuTarget, MenuTargetKind,
 };
+
+/// Links through command-only chains followed for one button.
+const CHAIN_DEPTH: u8 = 8;
+/// Pre-commands run for one chain, `Goto`s included.
+const PRE_STEPS: usize = 64;
+/// More commands than a chain's command table may hold
+/// (`ifoRead_PGC_COMMAND_TBL`).
+const COMMAND_LIMIT: usize = 255;
 
 /// Bytes of one sector, and of one pack.
 const SECTOR: usize = 2048;
@@ -118,6 +133,8 @@ struct Chain {
     stream: u8,
     /// The first cell's first and last sectors.
     cell: Option<(u32, u32)>,
+    /// The commands the chain runs before its cells.
+    pre: Vec<[u8; 8]>,
 }
 
 /// What a chain's first cell shows.
@@ -207,6 +224,7 @@ pub(super) fn read(
         domains: &domains,
         titles: &titles,
         pages: &pages,
+        depth: Cell::new(0),
     };
     let pages = found
         .into_iter()
@@ -358,7 +376,24 @@ fn chain(pgc: &[u8], entry: u8, wide: bool) -> Result<Chain> {
             .collect(),
         stream: SUBPICTURE_STREAM + stream,
         cell,
+        pre: pre_commands(pgc)?,
     })
+}
+
+/// The pre-commands of the program chain `pgc`; none when it has no command
+/// table or the table holds more than a chain may.
+fn pre_commands(pgc: &[u8]) -> Result<Vec<[u8; 8]>> {
+    let at = usize::from(u16be(pgc, 0xe4)?);
+    if at == 0 {
+        return Ok(Vec::new());
+    }
+    let table = pgc.get(at..at + 8).ok_or(Unreadable)?;
+    let counts = [u16be(table, 0)?, u16be(table, 2)?, u16be(table, 4)?].map(usize::from);
+    if counts.iter().sum::<usize>() >= COMMAND_LIMIT {
+        return Ok(Vec::new());
+    }
+    let commands = pgc.get(at + 8..at + 8 + counts[0] * 8).ok_or(Unreadable)?;
+    Ok(commands.as_chunks::<8>().0.to_vec())
 }
 
 /// What the cell from sector `first` to `last` of `vob` shows: its first
@@ -542,6 +577,8 @@ struct Resolver<'a> {
     domains: &'a [Domain],
     titles: &'a [DvdReference],
     pages: &'a HashMap<(u8, u16), u8>,
+    /// Command-only chains being followed, within [`CHAIN_DEPTH`].
+    depth: Cell<u8>,
 }
 
 impl Resolver<'_> {
@@ -664,21 +701,75 @@ impl Resolver<'_> {
     }
 
     /// Menu program chain `number` of the domain of title set `set`: a page
-    /// when one was read for it.
+    /// when one was read for it, else where a chain without cells leads.
     fn chain(&self, set: u8, number: u16) -> MenuTarget {
         if let Some(page) = self.pages.get(&(set, number)) {
             return target(MenuTargetKind::Page, Some(u32::from(*page)));
         }
-        let defined = self
-            .domains
-            .iter()
-            .find(|domain| domain.set == set)
-            .is_some_and(|domain| (1..=domain.chains.len()).contains(&usize::from(number)));
+        let domain = self.domains.iter().find(|domain| domain.set == set);
+        let chain = domain.and_then(|domain| {
+            usize::from(number)
+                .checked_sub(1)
+                .and_then(|at| domain.chains.get(at))
+        });
+        if let (Some(domain), Some(chain)) = (domain, chain)
+            && chain.cell.is_none()
+            && let Some(target) = self.pre(domain, chain)
+        {
+            return target;
+        }
         MenuTarget {
             title_set: Some(set),
             computed: false,
-            ..target(MenuTargetKind::Menu, defined.then_some(u32::from(number)))
+            ..target(
+                MenuTargetKind::Menu,
+                chain.is_some().then_some(u32::from(number)),
+            )
         }
+    }
+
+    /// Where the pre-commands of `chain` lead: the first of them that jumps
+    /// or links, computed when a comparison could have skipped or changed
+    /// the way there. `None` when none does or the chains run too deep.
+    fn pre(&self, domain: &Domain, chain: &Chain) -> Option<MenuTarget> {
+        let depth = self.depth.get();
+        if depth >= CHAIN_DEPTH {
+            return Some(MenuTarget {
+                computed: true,
+                ..target(MenuTargetKind::Menu, None)
+            });
+        }
+        self.depth.set(depth + 1);
+        let mut found = None;
+        let mut compared = false;
+        let mut line = 0;
+        for _ in 0..PRE_STEPS {
+            let Some(command) = chain.pre.get(line) else {
+                break;
+            };
+            line += 1;
+            let conditional = (command[1] >> 4) & 7 != 0;
+            if command[0] >> 5 == 0 {
+                // Special commands: a Goto moves to its line, a Break ends
+                // the commands; a conditional one may or may not.
+                match (command[1] & 0x0f, conditional) {
+                    (1, false) => line = usize::from(command[7]).saturating_sub(1),
+                    (2, false) => break,
+                    (1 | 2, true) => compared = true,
+                    _ => {}
+                }
+                continue;
+            }
+            if let Some(target) = self.target(command, domain, chain) {
+                found = Some(MenuTarget {
+                    computed: target.computed || compared,
+                    ..target
+                });
+                break;
+            }
+        }
+        self.depth.set(depth);
+        found
     }
 }
 

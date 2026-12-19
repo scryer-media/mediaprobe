@@ -23,6 +23,8 @@ struct Pgc {
     up: u16,
     /// The subpicture stream control word of stream 0.
     stream: u32,
+    /// The commands it runs before its cells.
+    pre: Vec<[u8; 8]>,
 }
 
 fn pgc_bytes(pgc: &Pgc) -> Vec<u8> {
@@ -43,6 +45,14 @@ fn pgc_bytes(pgc: &Pgc) -> Vec<u8> {
         be16(&mut bytes, 232, CHAIN_HEADER as u16);
         be32(&mut bytes, CHAIN_HEADER + 8, first);
         be32(&mut bytes, CHAIN_HEADER + 20, last);
+    }
+    if !pgc.pre.is_empty() {
+        let at = bytes.len();
+        be16(&mut bytes, 0xe4, at as u16);
+        bytes.extend((pgc.pre.len() as u16).to_be_bytes());
+        bytes.extend([0; 4]);
+        bytes.extend(((8 + pgc.pre.len() * 8 - 1) as u16).to_be_bytes());
+        bytes.extend(pgc.pre.iter().flatten());
     }
     bytes
 }
@@ -499,6 +509,7 @@ fn first_play_resume_and_moves_inside_the_chain_resolve_as_far_as_they_can() {
         domains: &domains,
         titles: &titles,
         pages: &pages,
+        depth: Cell::new(0),
     };
     let here = &domains[0];
     let resolve = |command: [u8; 8]| resolver.target(&command, here, &here.chains[0]);
@@ -671,6 +682,7 @@ fn a_menu_is_the_chain_whose_whole_entry_id_names_it() {
         domains: &domains,
         titles: &titles,
         pages: &pages,
+        depth: Cell::new(0),
     };
     let here = &domains[0];
     let resolve = |command: [u8; 8]| resolver.target(&command, here, &here.chains[0]);
@@ -745,5 +757,132 @@ fn the_menu_language_unit_is_the_callers_when_listed_and_else_the_first() {
     assert_eq!(
         menu.pages[1].program_chain.as_ref().unwrap().language,
         Some("en".into())
+    );
+}
+
+/// Title `title` of title set 1.
+fn reference(title: u8) -> DvdReference {
+    DvdReference {
+        id: title.to_string(),
+        set: 1,
+        title,
+        angles: 1,
+        dynamic: false,
+    }
+}
+
+/// JumpVTS_TT title `title` of the title set.
+fn jump_title(title: u8) -> [u8; 8] {
+    [0x30, 3, 0, 0, 0, title, 0, 0]
+}
+
+/// Goto line `line`, from 1; when `compared`, only if a register holds a
+/// value.
+fn goto(line: u8, compared: bool) -> [u8; 8] {
+    [0, if compared { 0x21 } else { 1 }, 0, 1, 0, 0, 0, line]
+}
+
+#[test]
+fn a_link_to_a_chain_of_commands_leads_where_its_pre_commands_lead() {
+    let chains = |pre: [Vec<[u8; 8]>; 3]| {
+        let [first, second, third] = pre;
+        let domain = Domain {
+            set: 1,
+            vob: String::new(),
+            width: 720,
+            height: 480,
+            language: None,
+            chains: [
+                Pgc {
+                    cell: Some((0, 0)),
+                    ..Pgc::default()
+                },
+                Pgc {
+                    pre: first,
+                    ..Pgc::default()
+                },
+                Pgc {
+                    pre: second,
+                    ..Pgc::default()
+                },
+                Pgc {
+                    pre: third,
+                    ..Pgc::default()
+                },
+            ]
+            .iter()
+            .map(|pgc| chain(&pgc_bytes(pgc), 0, false).unwrap())
+            .collect(),
+        };
+        vec![domain]
+    };
+    let titles = [reference(1), reference(2)];
+    let pages = HashMap::from([((1, 1), 0)]);
+    let lead = |domains: &[Domain], command: [u8; 8]| {
+        let resolver = Resolver {
+            domains,
+            titles: &titles,
+            pages: &pages,
+            depth: Cell::new(0),
+        };
+        resolver.target(&command, &domains[0], &domains[0].chains[0])
+    };
+    let title = |number| MenuTarget {
+        computed: true,
+        ..to(MenuTargetKind::Title, Some(number))
+    };
+
+    // An episode button links to a chain that jumps to the episode's title,
+    // here after a Goto over a line it never runs.
+    let domains = chains([
+        vec![goto(3, false), link_pgcn(1), jump_title(2)],
+        vec![],
+        vec![],
+    ]);
+    // A link after a register setting is computed; the title is not.
+    assert_eq!(
+        lead(&domains, link_pgcn(2)),
+        Some(MenuTarget {
+            computed: false,
+            ..title(2)
+        })
+    );
+    // Through two chains of commands to a chapter.
+    let domains = chains([vec![link_pgcn(3)], vec![jump_chapter(1, 4)], vec![]]);
+    assert_eq!(
+        lead(&domains, link_pgcn(2)),
+        Some(MenuTarget {
+            chapter: Some(4),
+            ..to(MenuTargetKind::Chapter, Some(1))
+        })
+    );
+    // An auto chain that goes on to the page of chain 1.
+    let domains = chains([vec![link_pgcn(1)], vec![], vec![]]);
+    assert_eq!(
+        lead(&domains, link_pgcn(2)),
+        Some(to(MenuTargetKind::Page, Some(0)))
+    );
+    // A comparison before the jump leaves it computed.
+    let domains = chains([
+        vec![goto(3, true), jump_title(1), jump_title(2)],
+        vec![],
+        vec![],
+    ]);
+    assert_eq!(lead(&domains, link_pgcn(2)), Some(title(1)));
+    // Chains that link to each other stay bounded and unresolved.
+    let domains = chains([vec![link_pgcn(3)], vec![link_pgcn(2)], vec![]]);
+    let target = lead(&domains, link_pgcn(2)).unwrap();
+    assert_eq!(
+        (target.kind, target.number, target.computed),
+        (MenuTargetKind::Menu, None, true)
+    );
+    // A chain whose commands lead nowhere is the menu it is.
+    let domains = chains([vec![], vec![], vec![]]);
+    assert_eq!(
+        lead(&domains, link_pgcn(4)),
+        Some(MenuTarget {
+            title_set: Some(1),
+            ..to(MenuTargetKind::Menu, Some(4))
+        })
     );
 }
