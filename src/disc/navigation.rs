@@ -6,6 +6,7 @@ use crate::{
     ProbeStatus, ProbeWarning, StreamKind,
 };
 
+use super::hdmv::Command;
 use super::image::ImageError;
 use crate::warning;
 
@@ -421,6 +422,49 @@ const MOVIE_OBJECT_TARGETS: usize = 4096;
 /// The commands are read, not run. `budget` is the number of targets the
 /// caller still accepts across the disc.
 pub(super) fn movie_objects(data: &[u8], budget: &mut usize) -> Result<Vec<DiscMovieObject>> {
+    let all = movie_object_commands(data)?;
+    let mut objects = Vec::with_capacity(all.len());
+    for commands in &all {
+        let mut object = DiscMovieObject::default();
+        let mut seen = HashSet::new();
+        for command in commands {
+            // Only the branch group starts anything.
+            if command.group != 0 {
+                continue;
+            }
+            let (kind, targets) = match (command.sub_group, command.branch) {
+                // Jump to or call a movie object.
+                (1, 0 | 2) => (0_u8, &mut object.objects),
+                // Jump to or call an index title.
+                (1, 1 | 3) => (1, &mut object.titles),
+                // Play a playlist: from its start, at a play item, at a mark.
+                (2, 0..=2) => (2, &mut object.playlists),
+                _ => continue,
+            };
+            // The target is the first operand: stated in the command, or
+            // held in a register the command names.
+            if command.operands == 0 || !command.immediate_destination {
+                object.computed_targets = true;
+                continue;
+            }
+            let target = command.destination;
+            if !seen.insert((kind, target)) {
+                continue;
+            }
+            if targets.len() >= MOVIE_OBJECT_TARGETS {
+                return Err(ImageError::Unsupported("Blu-ray movie object target count"));
+            }
+            *budget = budget.checked_sub(1).ok_or(ImageError::Budget)?;
+            targets.push(target);
+        }
+        objects.push(object);
+    }
+    Ok(objects)
+}
+
+/// A Blu-ray `MovieObject.bdmv`: each object's commands, decoded one by one,
+/// in the order [`DiscIndexEntry`] numbers the objects.
+pub(super) fn movie_object_commands(data: &[u8]) -> Result<Vec<Vec<Command>>> {
     if data.get(..4) != Some(b"MOBJ")
         || !matches!(data.get(4..8), Some(b"0100" | b"0200" | b"0300"))
     {
@@ -437,41 +481,16 @@ pub(super) fn movie_objects(data: &[u8], budget: &mut usize) -> Result<Vec<DiscM
     for _ in 0..count {
         let commands = usize::from(u16be(body, at + 2)?);
         at += 4;
-        let mut object = DiscMovieObject::default();
-        let mut seen = HashSet::new();
-        for command in bounded(body, at, commands * 12)?.chunks_exact(12) {
-            at += 12;
-            // Only the branch group starts anything.
-            if command[0] >> 3 & 0x03 != 0 {
-                continue;
-            }
-            let option = command[1] & 0x0f;
-            let (kind, targets) = match (command[0] & 0x07, option) {
-                // Jump to or call a movie object.
-                (1, 0 | 2) => (0_u8, &mut object.objects),
-                // Jump to or call an index title.
-                (1, 1 | 3) => (1, &mut object.titles),
-                // Play a playlist: from its start, at a play item, at a mark.
-                (2, 0..=2) => (2, &mut object.playlists),
-                _ => continue,
-            };
-            // The target is the first operand: stated in the command, or
-            // held in a register the command names.
-            if command[0] >> 5 == 0 || command[1] & 0x80 == 0 {
-                object.computed_targets = true;
-                continue;
-            }
-            let target = u32::from_be_bytes([command[4], command[5], command[6], command[7]]);
-            if !seen.insert((kind, target)) {
-                continue;
-            }
-            if targets.len() >= MOVIE_OBJECT_TARGETS {
-                return Err(ImageError::Unsupported("Blu-ray movie object target count"));
-            }
-            *budget = budget.checked_sub(1).ok_or(ImageError::Budget)?;
-            targets.push(target);
-        }
-        objects.push(object);
+        let bytes = bounded(body, at, commands * 12)?;
+        at += bytes.len();
+        objects.push(
+            bytes
+                .as_chunks::<12>()
+                .0
+                .iter()
+                .map(Command::decode)
+                .collect(),
+        );
     }
     Ok(objects)
 }

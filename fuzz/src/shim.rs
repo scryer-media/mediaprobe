@@ -136,6 +136,17 @@ pub fn analyze_folder(files: &[FolderFile]) -> (Value, u64) {
     (to_json(details), folder.bytes_read)
 }
 
+/// Read the HDMV menu of a disc folder made of `files`: the menu and the
+/// bytes the reader took from the folder, counted outside the parser.
+pub fn read_menu(files: &[FolderFile]) -> (mediaprobe::DiscMenu, u64) {
+    let mut folder = Folder {
+        files,
+        bytes_read: 0,
+    };
+    let menu = mediaprobe::read_disc_menu(&mut folder);
+    (menu, folder.bytes_read)
+}
+
 /// The structural diagnosis, which samples payloads the probe skips.
 pub fn diagnose<R: Read + Seek>(source: R, extension: &str) -> Option<Value> {
     mediaprobe::__fuzzing::diagnose_source(source, extension, DiagnosticsOptions::default())

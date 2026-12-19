@@ -186,3 +186,71 @@ fn packet_readers_agree_on_built_movies() {
         }
     }
 }
+
+/// One record of a fuzzed disc folder: the pick byte, a little-endian
+/// length and the content.
+fn record(pick: u8, content: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![pick];
+    bytes.extend((content.len() as u16).to_le_bytes());
+    bytes.extend(content);
+    bytes
+}
+
+#[test]
+fn disc_menu_target_reads_an_authored_menu_and_noise() {
+    // The top menu runs movie object 0, which plays playlist 0.
+    let mut index = b"INDX0200".to_vec();
+    index.extend(40_u32.to_be_bytes());
+    index.resize(40, 0);
+    index.extend(26_u32.to_be_bytes());
+    index.extend([0; 12]);
+    index.extend([0x40, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0]);
+    index.extend([0, 0]);
+    let mut objects = b"MOBJ0200".to_vec();
+    objects.resize(40, 0);
+    objects.extend(22_u32.to_be_bytes());
+    objects.extend([0, 0, 0, 0, 0, 1, 0, 0, 0, 1]);
+    objects.extend([0x22, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // A composition of one page without buttons, then the end segment.
+    let mut composition = vec![0x18, 0, 38, 0x07, 0x80, 0x04, 0x38, 0x10, 0, 0, 0x80, 0xc0];
+    composition.extend([0, 0, 26, 0x80, 0, 0, 0, 1]);
+    composition.extend([
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0,
+    ]);
+    composition.extend([0x80, 0, 0]);
+    let input = [
+        record(0, &index),
+        record(1, &objects),
+        record(2, &disc_image::mpls(&[("00000", 0, 45_000)])),
+        record(0x47, &composition),
+    ]
+    .concat();
+    let files = [
+        ("BDMV/index.bdmv".to_string(), index.len() as u64, index),
+        (
+            "BDMV/MovieObject.bdmv".to_string(),
+            objects.len() as u64,
+            objects,
+        ),
+        (
+            "BDMV/PLAYLIST/00000.mpls".to_string(),
+            0,
+            disc_image::mpls(&[("00000", 0, 45_000)]),
+        ),
+        (
+            "BDMV/STREAM/00000.m2ts".to_string(),
+            0,
+            targets::graphics_clip(&composition),
+        ),
+    ]
+    .map(|(path, _, bytes)| (path, bytes.len() as u64, bytes));
+    let (menu, _) = mediaprobe_fuzz::shim::read_menu(&files);
+    assert_eq!(menu.status, mediaprobe::DiscMenuStatus::Available);
+    assert_eq!(menu.pages.len(), 1);
+    targets::disc_menu(&input);
+    for at in (0..input.len()).step_by(37) {
+        targets::disc_menu(&input[..at]);
+    }
+    targets::disc_menu(&[0x47, 0xff, 0x00]);
+    targets::disc_menu(&[0xff; 512]);
+}

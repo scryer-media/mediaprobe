@@ -14,6 +14,16 @@ is a released version.
   and 262,144 reads and seeks (`io::ErrorKind::FileTooLarge`).
 - New feature `disc-reader` builds `DiscReader` alone, without the parser
   and with no added dependency. `probe` includes it.
+- `read_disc_menu` reads the HDMV menu of a Blu-ray folder as a `DiscMenu`:
+  its pages, each button's place, its normal and selected images (palette
+  and decoded index bytes), and the `MenuTarget`s its commands lead to.
+  Commands are followed through the movie objects, not run; a register a
+  button sets is carried into the objects it jumps to, and a target that
+  depends on any other value is marked `computed`. A disc whose index runs
+  a Java object reports `java`, one without a menu `none`, and malformed,
+  encrypted or oversized input `unreadable`. A read is bounded to 512 MiB,
+  256 pages, 512 buttons a page, 4096 by 4096 pixels an image and 64 MiB
+  held for one menu. Available with `probe`.
 
 ## 0.4.1 - 2026-12-18
 

@@ -4,7 +4,7 @@ use std::io::Cursor;
 use super::*;
 
 #[path = "../../tests/support/disc_image.rs"]
-mod authored_image;
+pub(super) mod authored_image;
 use authored_image::{both32, iso, mpls};
 
 /// Codec, language, default flag and commentary role of each audio stream in
@@ -781,14 +781,14 @@ fn dvd_first_angle_and_unsupported_interleaving_are_distinct() {
 
 /// A disc folder held in memory. Names are stored in lower case, as an
 /// extracted disc often is, and every call is recorded.
-struct MemoryFolder {
+pub(super) struct MemoryFolder {
     files: Vec<(String, Vec<u8>)>,
     listed: Vec<String>,
     read: std::collections::BTreeSet<String>,
 }
 
 impl MemoryFolder {
-    fn new(files: &[(&str, Vec<u8>)]) -> Self {
+    pub(super) fn new(files: &[(&str, Vec<u8>)]) -> Self {
         Self {
             files: files
                 .iter()

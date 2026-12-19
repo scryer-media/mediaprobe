@@ -38,10 +38,15 @@ use serde::{Deserialize, Serialize};
 pub mod caption;
 mod codec;
 pub mod formats;
+mod menu;
 mod picture;
 pub mod warning;
 
 pub use codec::Codec;
+pub use menu::{
+    DiscMenu, DiscMenuStatus, MenuBackground, MenuButton, MenuImage, MenuPage, MenuRect,
+    MenuTarget, MenuTargetKind,
+};
 pub use picture::{ChromaLocation, ChromaSubsampling, HdrFormat, ParseLabelError};
 
 /// The version of the analysis rules that produced a record. Bumped whenever

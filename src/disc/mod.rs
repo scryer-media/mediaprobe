@@ -5,7 +5,9 @@ mod cpi;
 #[cfg(test)]
 mod fixtures;
 mod folder;
+mod hdmv;
 mod image;
+mod menu;
 mod navigation;
 mod reader;
 mod streams;
@@ -28,6 +30,7 @@ use crate::source::{BoundedSource, Extent, ExtentSource, FileSource, MediaSource
 use crate::{ProbeDepth, ProbeError, ProbeOptions};
 pub use folder::{DiscFolder, DiscFolderEntry};
 use image::{Image, ImageError, ImageFile};
+pub(crate) use menu::read as read_menu;
 use navigation::warning;
 pub use reader::DiscReader;
 

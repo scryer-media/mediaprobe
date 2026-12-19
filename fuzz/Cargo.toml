@@ -201,6 +201,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "disc_menu"
+path = "fuzz_targets/disc_menu.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "simd_differential"
 path = "fuzz_targets/simd_differential.rs"
 test = false

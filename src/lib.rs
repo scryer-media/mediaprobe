@@ -492,6 +492,26 @@ pub fn probe_disc(
     disc::analyze(path.as_ref(), selection, options)
 }
 
+/// Reads the HDMV menu of a Blu-ray disc stored as a folder of files, read
+/// through `folder`: its pages, each button's place and images, and what
+/// each button's commands lead to.
+///
+/// The menu's graphics come from the clips that the playlists of the top
+/// menu and first play present, their subpaths' clips included; the first
+/// complete display set found is the menu. The commands are followed, never
+/// run: a value a button sets in a register is carried into the movie
+/// objects it jumps to, and a target that depends on any other value is
+/// marked [`computed`](MenuTarget::computed).
+///
+/// A disc whose index runs a Java object reports [`DiscMenuStatus::Java`].
+/// Malformed or encrypted input, or input past the reader's bounds (512 MiB
+/// read, 256 pages, 512 buttons a page, 4096 by 4096 pixels an image, 64 MiB
+/// held for one menu), reports [`DiscMenuStatus::Unreadable`].
+#[cfg(feature = "probe")]
+pub fn read_disc_menu(folder: &mut dyn DiscFolder) -> DiscMenu {
+    disc::read_menu(folder)
+}
+
 /// Probes a disc stored as a folder of files (a `BDMV` or `VIDEO_TS` tree),
 /// read through `folder`, with the title `selection` names.
 ///
