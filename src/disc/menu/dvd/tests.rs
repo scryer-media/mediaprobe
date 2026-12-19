@@ -365,6 +365,7 @@ fn each_menu_chain_with_buttons_is_a_page_and_commands_name_where_they_lead() {
         })
     );
     assert_eq!(title_menu.background.clip, "VIDEO_TS/VIDEO_TS.VOB#0-1");
+    assert_eq!(title_menu.background.frame, title_menu.background.time);
     assert!(
         (title_menu.background.time - 0.5).abs() < 1e-9,
         "{}",

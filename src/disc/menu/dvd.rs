@@ -240,6 +240,7 @@ pub(super) fn read(
                 background: MenuBackground {
                     clip: format!("{}#{first}-{last}", domain.vob),
                     time: shown.time,
+                    frame: shown.time,
                 },
                 buttons: shown
                     .buttons

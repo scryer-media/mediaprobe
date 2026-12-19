@@ -424,7 +424,8 @@ fn start_playlists(objects: &[Vec<Command>], starts: &[usize]) -> Vec<u32> {
 
 /// Where the page is drawn: the main-path clip that carries the graphics,
 /// or the playlist's first clip when a subpath carries them, at the
-/// composition's time after that play item's IN time.
+/// composition's time after that play item's IN time, with the frame to
+/// show behind it midway from then to the play item's end.
 fn background(playlist: &DiscTitle, clip: &str, pts: Option<u64>) -> MenuBackground {
     let segment = playlist
         .segments
@@ -434,13 +435,21 @@ fn background(playlist: &DiscTitle, clip: &str, pts: Option<u64>) -> MenuBackgro
     let Some(segment) = segment else {
         return MenuBackground {
             clip: clip.to_string(),
-            time: 0.0,
+            ..MenuBackground::default()
         };
     };
-    let time = pts.map_or(0.0, |pts| pts as f64 / 90_000.0 - segment.in_seconds);
+    let time = pts
+        .map_or(0.0, |pts| pts as f64 / 90_000.0 - segment.in_seconds)
+        .max(0.0);
+    let span = segment.out_seconds - segment.in_seconds;
     MenuBackground {
         clip: segment.path.clone(),
-        time: time.max(0.0),
+        time,
+        frame: if span > time {
+            time + (span - time) / 2.0
+        } else {
+            time
+        },
     }
 }
 

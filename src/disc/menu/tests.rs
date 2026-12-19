@@ -368,6 +368,13 @@ fn a_button_that_sets_a_register_and_jumps_resolves_to_its_playlist() {
         "{}",
         page.background.time
     );
+    // The frame behind it is midway from then to the play item's end, 19
+    // seconds after its start.
+    assert!(
+        (page.background.frame - 10.0).abs() < 1e-6,
+        "{}",
+        page.background.frame
+    );
     assert_eq!(page.buttons.len(), 3);
     let first = &page.buttons[0];
     assert_eq!(first.id, 1);

@@ -110,6 +110,13 @@ pub struct MenuBackground {
     pub clip: String,
     /// Seconds after the play item's IN time at which the page is shown.
     pub time: f64,
+    /// Seconds after the play item's IN time of a frame to show behind the
+    /// page: one where its artwork has settled, past the fade or animation
+    /// a menu's video opens with and before the one it closes its loop
+    /// with. Blu-ray: midway from when the page is shown to the play
+    /// item's OUT time. DVD: when the highlight starts, which the disc sets
+    /// for when the menu is ready.
+    pub frame: f64,
 }
 
 /// A rectangle on a menu page, in pixels from its top left corner.
