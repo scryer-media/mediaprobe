@@ -7,6 +7,7 @@ mod fixtures;
 mod folder;
 mod image;
 mod navigation;
+mod reader;
 mod streams;
 #[cfg(test)]
 mod udf_fixtures;
@@ -28,6 +29,7 @@ use crate::{ProbeDepth, ProbeError, ProbeOptions};
 pub use folder::{DiscFolder, DiscFolderEntry};
 use image::{Image, ImageError, ImageFile};
 use navigation::warning;
+pub use reader::DiscReader;
 
 const NAVIGATION_BUDGET: u64 = 32 * 1024 * 1024;
 /// `container_format` of a disc read from a folder.

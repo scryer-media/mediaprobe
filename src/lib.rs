@@ -132,7 +132,7 @@ mod source;
 mod tags;
 
 #[cfg(feature = "probe")]
-pub use disc::{DiscFolder, DiscFolderEntry};
+pub use disc::{DiscFolder, DiscFolderEntry, DiscReader};
 pub use model::*;
 #[cfg(feature = "probe")]
 pub use packets::{

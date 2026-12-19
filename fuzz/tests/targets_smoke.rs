@@ -5,6 +5,36 @@
 
 use mediaprobe_fuzz::{build, inputs, params, targets};
 
+#[path = "../../tests/support/disc_image.rs"]
+mod disc_image;
+
+#[test]
+fn disc_reader_target_exercises_authored_files_and_truncated_media() {
+    let files = [
+        (
+            "BDMV/PLAYLIST/00001.MPLS",
+            disc_image::mpls(&[("00001", 0, 45_000)]),
+        ),
+        (
+            "BDMV/CLIPINF/00001.CLPI",
+            disc_image::clpi(20, 45_000, &[(0, 0)]),
+        ),
+    ];
+    for mut image in [
+        disc_image::iso(&files),
+        disc_image::udf_image::udf(&files, true),
+    ] {
+        let requested = mediaprobe_fuzz::shim::read_disc(std::io::Cursor::new(&image), 0, 7);
+        assert!(requested.0 > 0);
+        targets::disc(&image);
+        image[0] = 1;
+        targets::disc(&image);
+        image[..8].fill(0xff);
+        targets::disc(&image);
+        targets::disc(&image[..16 * 2048]);
+    }
+}
+
 const PAYLOADS: [&[u8]; 4] = [
     &[],
     &[0x00, 0x00, 0x03, 0x01, 0xFF],

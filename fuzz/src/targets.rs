@@ -111,9 +111,23 @@ pub fn dolby_vision(data: &[u8]) {
     run(&inputs::dolby_vision(data));
 }
 
-/// Disc images: the reader only takes a path, so the input goes to a
-/// per-process scratch file first.
+/// Disc images through a seekable reader and the path-based probe.
 pub fn disc(data: &[u8]) {
+    let mut counting = Counting::new(Cursor::new(data));
+    let seed = data
+        .first_chunk::<8>()
+        .copied()
+        .map(u64::from_le_bytes)
+        .unwrap_or_default();
+    let length = match seed & 3 {
+        0 => 0,
+        1 => data.len() as u64,
+        _ => seed,
+    };
+    let (bytes, operations) = shim::read_disc(&mut counting, length, seed);
+    assert!(counting.bytes <= 256 * 1024 * 1024 + bytes);
+    assert!(counting.operations <= 262_144 + ENTRY_OPERATIONS + operations);
+
     thread_local! {
         static PATH: std::path::PathBuf = std::env::temp_dir()
             .join(format!("mediaprobe-fuzz-{}.iso", std::process::id()));

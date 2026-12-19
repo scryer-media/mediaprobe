@@ -8,7 +8,7 @@ fn word(bytes: &mut [u8], at: usize, value: u16) {
 fn dword(bytes: &mut [u8], at: usize, value: u32) {
     bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
-fn tag(bytes: &mut [u8], kind: u16, block: u32, used: usize, version: u16) {
+pub(crate) fn tag(bytes: &mut [u8], kind: u16, block: u32, used: usize, version: u16) {
     word(bytes, 0, kind);
     word(bytes, 2, version);
     word(bytes, 6, 1);
