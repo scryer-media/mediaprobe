@@ -1044,16 +1044,21 @@ fn dvd_time(data: &[u8]) -> Result<f64> {
     let minutes = bcd(data[1])?;
     let seconds = bcd(data[2])?;
     let frames = bcd(data[3] & 63)?;
-    let rate: f64 = match data[3] >> 6 {
-        1 => 25.0,
-        3 => 30000.0 / 1001.0,
-        0 if frames == 0 => 1.0,
+    // The time is a frame count: whole seconds of the nominal rate, then
+    // frames. At NTSC the nominal rate is 30, so the count is of
+    // 30000/1001 frames and the clock runs 1001/1000 slow: an hour of
+    // BCD time is 3603.6 s of video.
+    let (nominal, frame_seconds) = match data[3] >> 6 {
+        1 => (25, 1.0 / 25.0),
+        3 => (30, 1001.0 / 30000.0),
+        0 if frames == 0 => (1, 1.0),
         _ => return Err(ImageError::Malformed("DVD time frame rate")),
     };
-    if minutes >= 60 || seconds >= 60 || f64::from(frames) >= rate.ceil() {
+    if minutes >= 60 || seconds >= 60 || frames >= nominal {
         return Err(ImageError::Malformed("DVD time range"));
     }
-    Ok(f64::from(hours * 3600 + minutes * 60 + seconds) + f64::from(frames) / rate)
+    let whole = hours * 3600 + minutes * 60 + seconds;
+    Ok(f64::from(whole * nominal + frames) * frame_seconds)
 }
 
 #[cfg(test)]
@@ -1061,10 +1066,19 @@ mod tests {
     use super::*;
     #[test]
     fn dvd_time_preserves_fractional_frames_and_rejects_invalid_bcd() {
+        // NTSC counts 30 frames a second of 30000/1001 each.
         assert!(
-            (dvd_time(&[0x01, 0x23, 0x45, 0xc1]).unwrap() - (5025.0 + 1001.0 / 30000.0)).abs()
+            (dvd_time(&[0x01, 0x23, 0x45, 0xc1]).unwrap()
+                - (5025.0 * 30.0 + 1.0) * 1001.0 / 30000.0)
+                .abs()
                 < 1e-8
         );
+        assert!((dvd_time(&[0x01, 0, 0, 0xc0]).unwrap() - 3603.6).abs() < 1e-8);
+        // PAL is exact.
+        assert!(
+            (dvd_time(&[0x01, 0, 0, 0x60 | 0x24]).unwrap() - (3600.0 + 24.0 / 25.0)).abs() < 1e-8
+        );
+        assert!(dvd_time(&[0, 0, 0, 0x40 | 0x25]).is_err());
         assert!(dvd_time(&[0, 0x6a, 0, 0]).is_err());
     }
     #[test]

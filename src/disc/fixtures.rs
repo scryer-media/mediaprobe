@@ -706,6 +706,42 @@ fn a_dvd_title_is_sampled_from_its_first_cell() {
 }
 
 #[test]
+fn an_ntsc_dvd_title_is_timed_at_30000_over_1001_frames_a_second() {
+    // The cells' BCD times count NTSC frames at a nominal 30 a second:
+    // two and three seconds of that clock are 2.002 s and 3.003 s.
+    let (vmg, mut vts) = dvd_navigation();
+    for index in 0..3 {
+        vts[4112 + 240 + index * 24 + 7] = 0xc0;
+    }
+    let bytes = iso(&[
+        ("VIDEO_TS/VIDEO_TS.IFO", vmg),
+        ("VIDEO_TS/VTS_01_0.IFO", vts),
+        ("VIDEO_TS/VTS_01_1.VOB", dvd_cell_payload().repeat(3)),
+    ]);
+    let analysis = inspect(
+        &mut Cursor::new(bytes),
+        Default::default(),
+        ProbeDepth::Full,
+    )
+    .unwrap();
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    assert!(close(analysis.duration_seconds.unwrap(), 5.005));
+    let title = &analysis.disc.unwrap().titles[0];
+    assert!(close(title.duration_seconds.unwrap(), 5.005));
+    let starts: Vec<f64> = title
+        .chapters
+        .iter()
+        .map(|chapter| chapter.start_seconds)
+        .collect();
+    assert_eq!(starts.len(), 2);
+    assert!(
+        close(starts[0], 0.0) && close(starts[1], 2.002),
+        "{starts:?}"
+    );
+    assert!(close(title.chapters[1].end_seconds.unwrap(), 5.005));
+}
+
+#[test]
 fn intact_dvd_uses_title_program_range_chapters_and_ifo_roles() {
     let (vmg, mut vts) = dvd_navigation();
     for (index, colour) in [0x0010_8080_u32, 0x00eb_8080].into_iter().enumerate() {
