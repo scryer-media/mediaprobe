@@ -505,6 +505,9 @@ fn inspect_image(
             );
             continue;
         }
+        if dvd && let Some(files) = title_files.get(&title.id) {
+            dvd_cell_times(source, &mut title.segments, files);
+        }
         // A DVD title set has one set of stream attributes, its information
         // file's, for every cell; the first cell answers for the title, and
         // sampling each would only spend the read budget again.
@@ -715,6 +718,56 @@ enum ClipProbe {
     Analyzed(Box<AnalysisDetails>),
     Encrypted,
 }
+/// Each cell's presentation start and end, from the navigation packs of its
+/// first and last video object units: two sector reads per cell. A pack
+/// that cannot be read, or that names another sector than its own, leaves
+/// the cell's times unknown.
+fn dvd_cell_times(
+    source: &mut dyn MediaSource,
+    segments: &mut [DiscSegment],
+    files: &[(String, ImageFile)],
+) {
+    for (segment, (_, file)) in segments.iter_mut().zip(files) {
+        let Some(cell) = &mut segment.dvd_cell else {
+            continue;
+        };
+        let mut nav = |sector: u32| {
+            let at = u64::from(sector.checked_sub(cell.first_sector)?) * 2048;
+            let mut clip = ExtentSource::new(source, file.extents.clone()).ok()?;
+            clip.seek(SeekFrom::Start(at)).ok()?;
+            let mut pack = [0; 2048];
+            std::io::Read::read_exact(&mut clip, &mut pack).ok()?;
+            dvd_nav_times(&pack).filter(|times| times.0 == sector)
+        };
+        let start = nav(cell.first_sector);
+        let end = nav(cell.last_unit_sector);
+        if let (Some(start), Some(end)) = (start, end) {
+            cell.start_90k = Some(start.1);
+            cell.end_90k = Some(end.2);
+        }
+    }
+}
+
+/// A navigation pack's presentation control information: the sector it
+/// says it is in, and its unit's presentation start and end (90 kHz).
+fn dvd_nav_times(pack: &[u8]) -> Option<(u32, u32, u32)> {
+    let mut at = 0;
+    while pack.get(at..at + 3)? == [0, 0, 1] {
+        if pack[at + 3] == 0xbf {
+            let pci = pack.get(at + 6..)?;
+            if pci.first() == Some(&0) {
+                let word = |offset: usize| {
+                    pci.get(1 + offset..5 + offset)
+                        .map(|bytes| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+                };
+                return Some((word(0)?, word(12)?, word(16)?));
+            }
+        }
+        at = crate::container::ps::skip_non_media(pack, at)?;
+    }
+    None
+}
+
 fn dvd_vob_extents(image: &Image, set: u8) -> Result<Vec<Extent>, ImageError> {
     let mut extents = Vec::new();
     let mut missing = false;
@@ -1135,7 +1188,7 @@ mod tests {
                         out_seconds: seconds[next(seconds.len() as u32) as usize],
                         angle: next(2),
                         sequence_id: [None, Some(0), Some(1)][next(3) as usize],
-                        sectors: None,
+                        dvd_cell: None,
                     })
                     .collect::<Vec<_>>();
                 // Mostly the same tables, joins, subpaths and extension data,

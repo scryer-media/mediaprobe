@@ -576,6 +576,7 @@ fn dvd_navigation() -> (Vec<u8>, Vec<u8>) {
         cell[6] = (index + 1) as u8;
         cell[7] = 0x40;
         be32(cell, 8, index as u32);
+        be32(cell, 16, index as u32);
         be32(cell, 20, index as u32);
     }
     (vmg, vts)
@@ -735,16 +736,17 @@ fn intact_dvd_uses_title_program_range_chapters_and_ifo_roles() {
     let title = &disc.titles[0];
     assert_eq!(disc.disc_type, "dvd");
     assert_eq!(title.segments.len(), 2);
+    let cells: Vec<_> = title
+        .segments
+        .iter()
+        .map(|segment| segment.dvd_cell.unwrap())
+        .collect();
     assert_eq!(
-        title
-            .segments
+        cells
             .iter()
-            .map(|segment| segment.sectors)
+            .map(|cell| (cell.first_sector, cell.last_sector, cell.last_unit_sector))
             .collect::<Vec<_>>(),
-        [
-            Some(crate::DiscSectorRange { first: 1, last: 1 }),
-            Some(crate::DiscSectorRange { first: 2, last: 2 }),
-        ]
+        [(1, 1, 1), (2, 2, 2)]
     );
     assert_eq!(title.subpicture_palette.len(), 16);
     assert_eq!(title.subpicture_palette[..3], [0x0010_8080, 0x00eb_8080, 0]);
@@ -808,6 +810,87 @@ fn dvd_commands(vts: &mut [u8], pre: u16, post: u16, cell: u16, command: [u8; 8]
 }
 
 /// The chain's command table with these pre, post and cell commands.
+/// A navigation pack for `sector` whose unit presents from `start` to
+/// `end` (90 kHz), padded to a sector.
+fn dvd_nav_pack(sector: u32, start: u32, end: u32) -> Vec<u8> {
+    let mut pack = dvd_cell_payload()[..14].to_vec();
+    pack.extend([0, 0, 1, 0xbb, 0, 6, 0x80, 0, 1, 4, 0xe1, 0xff]);
+    let mut pci = vec![0; 0x3d4];
+    pci[1..5].copy_from_slice(&sector.to_be_bytes());
+    pci[13..17].copy_from_slice(&start.to_be_bytes());
+    pci[17..21].copy_from_slice(&end.to_be_bytes());
+    pack.extend([0, 0, 1, 0xbf]);
+    pack.extend((pci.len() as u16).to_be_bytes());
+    pack.extend(pci);
+    pack.resize(2048, 0xff);
+    pack
+}
+
+#[test]
+fn a_dvd_cell_reports_its_place_its_joins_and_its_navigation_pack_times() {
+    let (vmg, mut vts) = dvd_navigation();
+    be32(&mut vts, 4100, 343);
+    let pgc = &mut vts[4112..];
+    be16(pgc, 234, 312);
+    for index in 0..3 {
+        be16(pgc, 312 + index * 4, 7);
+        pgc[315 + index * 4] = index as u8 + 1;
+    }
+    // The title's second cell plays on seamlessly; its third restarts the
+    // clock.
+    pgc[240 + 48] |= 0x08;
+    pgc[240 + 48] |= 0x02;
+    // The last pack names a sector it is not in.
+    let vob = [
+        dvd_nav_pack(0, 0, 3003),
+        dvd_nav_pack(1, 3003, 6006),
+        dvd_nav_pack(9, 6006, 9009),
+    ]
+    .concat();
+    let bytes = iso(&[
+        ("VIDEO_TS/VIDEO_TS.IFO", vmg),
+        ("VIDEO_TS/VTS_01_0.IFO", vts),
+        ("VIDEO_TS/VTS_01_1.VOB", vob),
+    ]);
+    let analysis = inspect(
+        &mut Cursor::new(bytes),
+        Default::default(),
+        ProbeDepth::Full,
+    )
+    .unwrap();
+    let disc = analysis.disc.unwrap();
+    let cells: Vec<_> = disc.titles[0]
+        .segments
+        .iter()
+        .map(|segment| segment.dvd_cell.unwrap())
+        .collect();
+    assert_eq!(
+        cells,
+        [
+            crate::DvdCell {
+                first_sector: 1,
+                last_sector: 1,
+                last_unit_sector: 1,
+                vob_id: 7,
+                cell_id: 2,
+                start_90k: Some(3003),
+                end_90k: Some(6006),
+                ..Default::default()
+            },
+            crate::DvdCell {
+                first_sector: 2,
+                last_sector: 2,
+                last_unit_sector: 2,
+                vob_id: 7,
+                cell_id: 3,
+                seamless: true,
+                stc_discontinuity: true,
+                ..Default::default()
+            },
+        ]
+    );
+}
+
 fn dvd_command_table(vts: &mut [u8], pre: &[[u8; 8]], post: &[[u8; 8]], cell: &[[u8; 8]]) {
     let count = pre.len() + post.len() + cell.len();
     be32(vts, 4100, 335 + 8 * count as u32);

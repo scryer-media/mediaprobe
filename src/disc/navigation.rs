@@ -157,7 +157,7 @@ pub(super) fn playlist(data: &[u8], id: String) -> Result<DiscTitle> {
             out_seconds: f64::from(output) / 45_000.0,
             angle: 1,
             sequence_id: Some(item[11]),
-            sectors: None,
+            dvd_cell: None,
         });
     }
     title.duration_seconds = Some(duration);
@@ -636,8 +636,9 @@ pub(super) fn dvd_title(
     let cells = bounded(pgc, cell_at, usize::from(pgc[3]) * 24)?;
     let mut regions = vec![(program_at, programs.len()), (cell_at, cells.len())];
     let positions_at = usize::from(u16be(pgc, 234)?);
+    let mut positions: &[u8] = &[];
     if positions_at != 0 {
-        let positions = bounded(pgc, positions_at, usize::from(pgc[3]) * 4)?;
+        positions = bounded(pgc, positions_at, usize::from(pgc[3]) * 4)?;
         regions.push((positions_at, positions.len()));
     }
     if programs.is_empty()
@@ -747,6 +748,7 @@ pub(super) fn dvd_title(
             );
         }
         let first_sector = u32be(cell, 8)?;
+        let last_unit_sector = u32be(cell, 16)?;
         let last_sector = u32be(cell, 20)?;
         if last_sector < first_sector {
             return Err(ImageError::Malformed("DVD cell sector ordering"));
@@ -761,9 +763,18 @@ pub(super) fn dvd_title(
             out_seconds: seconds,
             angle: 1,
             sequence_id: None,
-            sectors: Some(crate::DiscSectorRange {
-                first: first_sector,
-                last: last_sector,
+            dvd_cell: Some(crate::DvdCell {
+                first_sector,
+                last_sector,
+                last_unit_sector,
+                vob_id: positions
+                    .get(index * 4..index * 4 + 2)
+                    .map_or(0, |id| u16::from_be_bytes([id[0], id[1]])),
+                cell_id: positions.get(index * 4 + 3).copied().unwrap_or(0),
+                seamless: cell[0] & 0x08 != 0,
+                stc_discontinuity: cell[0] & 0x02 != 0,
+                start_90k: None,
+                end_90k: None,
             }),
         });
         duration += seconds;

@@ -908,18 +908,40 @@ pub struct DiscSegment {
     /// On Blu-ray it is the play item's system time clock id, which names a
     /// clock sequence in the clip information.
     pub sequence_id: Option<u8>,
-    /// A DVD cell's first and last sector, counted from the start of its
-    /// title set's title video files (`VTS_nn_1.VOB` onward) taken as one;
-    /// `None` for other disc formats.
-    pub sectors: Option<DiscSectorRange>,
+    /// Where a DVD cell lies in its title set and how it joins the cell
+    /// before it; `None` for other disc formats.
+    pub dvd_cell: Option<DvdCell>,
 }
 
-/// An inclusive range of 2048-byte sectors.
+/// A DVD cell's place in its title set's title video files (`VTS_nn_1.VOB`
+/// onward, taken as one and counted in 2048-byte sectors), and its
+/// presentation times.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
-pub struct DiscSectorRange {
-    pub first: u32,
-    pub last: u32,
+pub struct DvdCell {
+    /// The cell's first sector.
+    pub first_sector: u32,
+    /// The cell's last sector.
+    pub last_sector: u32,
+    /// The first sector of the cell's last video object unit: its
+    /// navigation pack.
+    pub last_unit_sector: u32,
+    /// The video object the program chain's cell position table names; 0
+    /// when it has none.
+    pub vob_id: u16,
+    /// The cell number in that video object; 0 when the table has none.
+    pub cell_id: u8,
+    /// The cell plays on from the cell before it without a pause.
+    pub seamless: bool,
+    /// The cell's timestamps do not continue those of the cell before it.
+    pub stc_discontinuity: bool,
+    /// The presentation start of the cell's first video object unit and
+    /// the end of its last, on the 90 kHz clock, as their navigation packs
+    /// state them. `None` when the packs were not read (a title not
+    /// inspected) or do not name the sectors they are in.
+    pub start_90k: Option<u32>,
+    /// See [`Self::start_90k`].
+    pub end_90k: Option<u32>,
 }
 
 /// One stream a Blu-ray playlist offers for a play item.
