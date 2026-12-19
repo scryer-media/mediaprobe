@@ -520,7 +520,8 @@ fn button(
     budget: &mut usize,
 ) -> Result<MenuButton> {
     let id = reader.u16()?;
-    reader.skip(2 + 1)?;
+    reader.skip(2)?;
+    let auto_action = reader.u8()? & 0x80 != 0;
     let x = reader.u16()?;
     let y = reader.u16()?;
     reader.skip(8)?;
@@ -545,6 +546,7 @@ fn button(
         .unwrap_or_default();
     Ok(MenuButton {
         id,
+        auto_action,
         rect: MenuRect {
             x,
             y,

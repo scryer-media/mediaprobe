@@ -142,6 +142,7 @@ struct Button {
     normal: u16,
     selected: u16,
     activated: u16,
+    auto_action: bool,
     commands: Vec<[u8; 12]>,
 }
 
@@ -152,13 +153,14 @@ fn button(id: u16, normal: u16, selected: u16, commands: Vec<[u8; 12]>) -> Butto
         normal,
         selected,
         activated: NO_OBJECT,
+        auto_action: false,
         commands,
     }
 }
 
 fn button_bytes(button: &Button) -> Vec<u8> {
     let mut bytes = button.id.to_be_bytes().to_vec();
-    bytes.extend([0, 0, 0]);
+    bytes.extend([0, 0, u8::from(button.auto_action) << 7]);
     bytes.extend(button.at.0.to_be_bytes());
     bytes.extend(button.at.1.to_be_bytes());
     bytes.extend([0; 8]);
@@ -572,4 +574,27 @@ fn scrambled_clips_are_unreadable_and_clips_without_graphics_are_no_menu() {
     let mut files = menu_disc();
     files[3].1 = clip(0x1011, &menu_segments());
     assert_eq!(read(&files).status, DiscMenuStatus::None);
+}
+
+/// Moves to index title `title`.
+fn jump_title(title: u32) -> [u8; 12] {
+    command(1, BRANCH, 1, 1, (true, false), title, 0)
+}
+
+#[test]
+fn an_auto_action_button_says_so() {
+    let mut pass = button(0, 0xffff, 0xffff, vec![jump_title(1)]);
+    pass.auto_action = true;
+    let segments = vec![
+        composition(&[
+            (0, 0, vec![vec![pass]]),
+            (1, 0, vec![vec![button(1, 0xffff, 0xffff, Vec::new())]]),
+        ]),
+        end(),
+    ];
+    let mut files = menu_disc();
+    files[3].1 = clip(0x1400, &segments);
+    let menu = read(&files);
+    assert!(menu.pages[0].buttons[0].auto_action);
+    assert!(!menu.pages[1].buttons[0].auto_action);
 }

@@ -118,6 +118,12 @@ pub struct MenuRect {
 pub struct MenuButton {
     /// The button's id, as the disc's commands name it.
     pub id: u16,
+    /// Blu-ray: whether the button runs its commands as soon as it is
+    /// selected, without waiting to be activated. A page whose every button
+    /// does so passes straight on to where they lead; it is never shown
+    /// for a choice.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_action: bool,
     /// Where the button is drawn; its size is that of its normal image, or
     /// zero when it has none.
     pub rect: MenuRect,
