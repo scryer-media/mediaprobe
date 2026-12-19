@@ -706,7 +706,10 @@ fn a_dvd_title_is_sampled_from_its_first_cell() {
 
 #[test]
 fn intact_dvd_uses_title_program_range_chapters_and_ifo_roles() {
-    let (vmg, vts) = dvd_navigation();
+    let (vmg, mut vts) = dvd_navigation();
+    for (index, colour) in [0x0010_8080_u32, 0x00eb_8080].into_iter().enumerate() {
+        be32(&mut vts, 4112 + 0xa4 + index * 4, colour);
+    }
     let bytes = iso(&[
         ("VIDEO_TS/VIDEO_TS.IFO", vmg),
         ("VIDEO_TS/VTS_01_0.IFO", vts),
@@ -732,6 +735,19 @@ fn intact_dvd_uses_title_program_range_chapters_and_ifo_roles() {
     let title = &disc.titles[0];
     assert_eq!(disc.disc_type, "dvd");
     assert_eq!(title.segments.len(), 2);
+    assert_eq!(
+        title
+            .segments
+            .iter()
+            .map(|segment| segment.sectors)
+            .collect::<Vec<_>>(),
+        [
+            Some(crate::DiscSectorRange { first: 1, last: 1 }),
+            Some(crate::DiscSectorRange { first: 2, last: 2 }),
+        ]
+    );
+    assert_eq!(title.subpicture_palette.len(), 16);
+    assert_eq!(title.subpicture_palette[..3], [0x0010_8080, 0x00eb_8080, 0]);
     assert_eq!(
         title
             .chapters

@@ -1135,6 +1135,7 @@ mod tests {
                         out_seconds: seconds[next(seconds.len() as u32) as usize],
                         angle: next(2),
                         sequence_id: [None, Some(0), Some(1)][next(3) as usize],
+                        sectors: None,
                     })
                     .collect::<Vec<_>>();
                 // Mostly the same tables, joins, subpaths and extension data,

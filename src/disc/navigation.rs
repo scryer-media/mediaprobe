@@ -157,6 +157,7 @@ pub(super) fn playlist(data: &[u8], id: String) -> Result<DiscTitle> {
             out_seconds: f64::from(output) / 45_000.0,
             angle: 1,
             sequence_id: Some(item[11]),
+            sectors: None,
         });
     }
     title.duration_seconds = Some(duration);
@@ -760,6 +761,10 @@ pub(super) fn dvd_title(
             out_seconds: seconds,
             angle: 1,
             sequence_id: None,
+            sectors: Some(crate::DiscSectorRange {
+                first: first_sector,
+                last: last_sector,
+            }),
         });
         duration += seconds;
         selected.push(DvdCell {
@@ -793,6 +798,12 @@ pub(super) fn dvd_title(
         });
     }
     title.duration_seconds = Some(duration);
+    title.subpicture_palette = pgc[0xa4..0xe4]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|colour| u32::from_be_bytes(*colour) & 0x00ff_ffff)
+        .collect();
     title.streams = dvd_streams(data, pgc)?;
     for index in 0..title.chapters.len() {
         title.chapters[index].end_seconds = Some(

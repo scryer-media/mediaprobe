@@ -908,6 +908,18 @@ pub struct DiscSegment {
     /// On Blu-ray it is the play item's system time clock id, which names a
     /// clock sequence in the clip information.
     pub sequence_id: Option<u8>,
+    /// A DVD cell's first and last sector, counted from the start of its
+    /// title set's title video files (`VTS_nn_1.VOB` onward) taken as one;
+    /// `None` for other disc formats.
+    pub sectors: Option<DiscSectorRange>,
+}
+
+/// An inclusive range of 2048-byte sectors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscSectorRange {
+    pub first: u32,
+    pub last: u32,
 }
 
 /// One stream a Blu-ray playlist offers for a play item.
@@ -1141,6 +1153,9 @@ pub struct DiscTitle {
     pub chapters: Vec<Chapter>,
     /// The title's streams.
     pub streams: Vec<StreamDetail>,
+    /// A DVD title's subpicture palette: the 16 colours its program chain
+    /// declares, each `0x00YYCrCb`; empty for other disc formats.
+    pub subpicture_palette: Vec<u32>,
     /// The report for inspecting this title.
     pub report: ProbeReport,
 }
