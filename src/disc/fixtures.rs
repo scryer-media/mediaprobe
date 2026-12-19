@@ -1899,3 +1899,77 @@ fn a_play_all_lists_its_items_as_titles_unless_a_playlist_plays_one_alone() {
     assert_eq!(disc.selected_title_id.as_deref(), Some("00001.1"));
     assert!(!disc.titles[2].streams.is_empty());
 }
+
+#[test]
+fn a_part_reads_only_what_its_playlist_read_and_an_unplayable_playlist_lists_none() {
+    let clip = video_clip();
+    let packets = (clip.len() / 192) as u32;
+    // Item 0 of playlist 00004 is a still, so that playlist cannot play.
+    let mut held = mpls(&[("00007", 0, 32_768), ("00008", 0, 32_768)]);
+    held[40 + 4 + 6 + 2 + 29] = 1;
+    let mut files = vec![
+        ("BDMV/index.bdmv", b"INDX0200".to_vec()),
+        ("BDMV/PLAYLIST/00001.MPLS", mpls(&[("00002", 0, 65_536)])),
+        // As long as 00001 and later on the disc: not its film.
+        (
+            "BDMV/PLAYLIST/00003.MPLS",
+            mpls(&[("00005", 0, 32_768), ("00006", 0, 32_768)]),
+        ),
+        ("BDMV/PLAYLIST/00004.MPLS", held),
+    ];
+    for clip_id in ["00002", "00005", "00006", "00007", "00008"] {
+        files.push((
+            Box::leak(format!("BDMV/CLIPINF/{clip_id}.CLPI").into_boxed_str()),
+            clip_information(packets),
+        ));
+        files.push((
+            Box::leak(format!("BDMV/STREAM/{clip_id}.M2TS").into_boxed_str()),
+            clip.clone(),
+        ));
+    }
+    let not_sampled = |title: &DiscTitle| {
+        title
+            .report
+            .warnings
+            .iter()
+            .any(|found| found.code == warning::DISC_TITLE_NOT_SAMPLED)
+    };
+
+    let mut source = BoundedSource::new(Cursor::new(iso(&files)), 64 * 1024 * 1024);
+    let analysis = inspect(&mut source, Default::default(), ProbeDepth::Full).unwrap();
+    let disc = analysis.disc.unwrap();
+    assert_eq!(disc.selected_title_id.as_deref(), Some("00001"));
+    let ids: Vec<&str> = disc.titles.iter().map(|title| title.id.as_str()).collect();
+    assert_eq!(ids, ["00001", "00003", "00004", "00003.1", "00003.2"]);
+    assert_eq!(disc.titles[2].report.status, ProbeStatus::Unsupported);
+    // 00003 was not read, so neither are its parts.
+    for title in &disc.titles[1..] {
+        if title.id != "00004" {
+            assert!(not_sampled(title), "{}: {:?}", title.id, title.report);
+        }
+    }
+
+    // Asked for, 00003 is read, and its parts with it, at no further cost.
+    let chosen = |title_id: &str| {
+        let mut source = BoundedSource::new(Cursor::new(iso(&files)), 64 * 1024 * 1024);
+        let analysis = inspect(
+            &mut source,
+            DiscSelection {
+                title_id: Some(title_id.into()),
+                ..Default::default()
+            },
+            ProbeDepth::Full,
+        )
+        .unwrap();
+        (analysis.disc.unwrap(), source.bytes_read)
+    };
+    let (disc, parent_read) = chosen("00003");
+    for part in &disc.titles[3..] {
+        assert!(!not_sampled(part), "{}: {:?}", part.id, part.report);
+        assert_eq!(part.part_of.as_ref().unwrap().title_id, "00003");
+    }
+    // A part asked for is read on its own, reading less than its playlist.
+    let (disc, part_read) = chosen("00003.2");
+    assert!(!not_sampled(&disc.titles[4]));
+    assert!(part_read < parent_read, "{part_read} {parent_read}");
+}

@@ -396,7 +396,7 @@ fn inspect_image(
                 }
             }
         }
-        drop_parts_played_alone(&mut disc.titles, &mut title_files);
+        drop_unlisted_parts(&mut disc.titles, &mut title_files);
         // Each clip information file was read once above, and its streams
         // already counted against the clip inventory budget.
         disc.clips = clip_information
@@ -521,7 +521,12 @@ fn inspect_image(
                                     .map(numeric_id)
                                     .unwrap_or(u32::MAX))
                 });
-        if !mapped && disc.selected_title_id.as_ref() != Some(&title.id) && !could_replace_selection
+        // A part goes on to read what its playlist already read, which
+        // costs nothing; it stops below at any clip that playlist left.
+        if !mapped
+            && disc.selected_title_id.as_ref() != Some(&title.id)
+            && !could_replace_selection
+            && title.part_of.is_none()
         {
             title.report.status = ProbeStatus::Incomplete;
             warning(
@@ -547,6 +552,22 @@ fn inspect_image(
                 continue;
             }
             if !cache.contains_key(key) {
+                // A part reads only what its playlist read, unless it is the
+                // title asked for or mapped: it never spends the read budget
+                // the disc's own playlists are read with.
+                if title.part_of.is_some()
+                    && !mapped
+                    && disc.selected_title_id.as_ref() != Some(&title.id)
+                {
+                    title.report.status = ProbeStatus::Incomplete;
+                    warning(
+                        &mut title.report,
+                        warning::DISC_TITLE_NOT_SAMPLED,
+                        "Navigation inventoried; media inspection is deferred until this title is selected or mapped",
+                    );
+                    first = None;
+                    break;
+                }
                 if cache.len() + failed_clips.len() >= 64 {
                     title.report.budget_exhausted = true;
                     warning(
@@ -654,7 +675,9 @@ fn inspect_image(
                     title.report.warnings.push(warning.clone());
                 }
             }
+            // A part is never the disc's film on its own: its playlist is.
             let better_automatic_choice = disc.automatic_selection
+                && title.part_of.is_none()
                 && selected_analysis
                     .as_ref()
                     .is_none_or(|previous: &AnalysisDetails| {
@@ -933,8 +956,10 @@ fn same_stream_formats(a: &AnalysisDetails, b: &AnalysisDetails) -> bool {
 const MAX_PART_TITLES: usize = 512;
 
 /// Leave out each title made from a play item that a playlist of its own
-/// plays alone: that playlist is the title.
-fn drop_parts_played_alone(
+/// plays alone, for that playlist is the title, and each made from a
+/// playlist whose navigation already reads it unplayable: such a playlist's
+/// items are not offered, so they are never read.
+fn drop_unlisted_parts(
     titles: &mut Vec<DiscTitle>,
     files: &mut BTreeMap<String, Vec<(String, ImageFile)>>,
 ) {
@@ -950,11 +975,19 @@ fn drop_parts_played_alone(
             },
         )
         .collect();
+    let unplayable: HashSet<&str> = titles
+        .iter()
+        .filter(|title| title.part_of.is_none() && !readable(title))
+        .map(|title| title.id.as_str())
+        .collect();
     let played_alone: Vec<bool> = titles
         .iter()
         .map(|title| {
-            title.part_of.is_some()
-                && match (title.segments.as_slice(), title.play_items.as_slice()) {
+            let Some(part_of) = &title.part_of else {
+                return false;
+            };
+            unplayable.contains(part_of.title_id.as_str())
+                || match (title.segments.as_slice(), title.play_items.as_slice()) {
                     ([segment], [item]) => alone.contains(&(
                         segment.path.as_str(),
                         item.in_time_45k,
@@ -965,6 +998,7 @@ fn drop_parts_played_alone(
         })
         .collect();
     drop(alone);
+    drop(unplayable);
     let mut index = 0;
     titles.retain(|title| {
         let keep = !played_alone[index];
@@ -974,6 +1008,13 @@ fn drop_parts_played_alone(
         }
         keep
     });
+}
+/// Whether a title's report leaves it to be read.
+fn readable(title: &DiscTitle) -> bool {
+    !matches!(
+        title.report.status,
+        ProbeStatus::Malformed | ProbeStatus::Unsupported | ProbeStatus::Encrypted
+    )
 }
 fn numeric_id(id: &str) -> u32 {
     id.parse().unwrap_or(u32::MAX)
