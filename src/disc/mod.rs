@@ -505,7 +505,16 @@ fn inspect_image(
             );
             continue;
         }
-        for (key, file) in title_files.get(&title.id).into_iter().flatten() {
+        // A DVD title set has one set of stream attributes, its information
+        // file's, for every cell; the first cell answers for the title, and
+        // sampling each would only spend the read budget again.
+        let sampled = if dvd { 1 } else { usize::MAX };
+        for (key, file) in title_files
+            .get(&title.id)
+            .into_iter()
+            .flatten()
+            .take(sampled)
+        {
             if let Some((status, message)) = failed_clips.get(key) {
                 title.report.status = *status;
                 warning(&mut title.report, warning::CLIP_PROBE_FAILED, message);

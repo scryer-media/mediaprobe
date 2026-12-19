@@ -679,6 +679,32 @@ fn dvd_navigation_packet_data_is_not_read_as_media_packets() {
 }
 
 #[test]
+fn a_dvd_title_is_sampled_from_its_first_cell() {
+    let (vmg, vts) = dvd_navigation();
+    // The title plays sectors 1 and 2; only the first holds media packets.
+    let vob = [dvd_cell_payload(), dvd_cell_payload(), vec![0xff; 2048]].concat();
+    let bytes = iso(&[
+        ("VIDEO_TS/VIDEO_TS.IFO", vmg),
+        ("VIDEO_TS/VTS_01_0.IFO", vts),
+        ("VIDEO_TS/VTS_01_1.VOB", vob),
+    ]);
+    let analysis = inspect(
+        &mut Cursor::new(bytes),
+        Default::default(),
+        ProbeDepth::Full,
+    )
+    .unwrap();
+    assert_eq!(
+        analysis.report.status,
+        ProbeStatus::Complete,
+        "{:?}",
+        analysis.report
+    );
+    assert_eq!(analysis.duration_seconds.map(f64::round), Some(5.0));
+    assert_eq!(analysis.disc.unwrap().titles[0].segments.len(), 2);
+}
+
+#[test]
 fn intact_dvd_uses_title_program_range_chapters_and_ifo_roles() {
     let (vmg, vts) = dvd_navigation();
     let bytes = iso(&[
