@@ -11,6 +11,34 @@
 //! to a title, a chapter or a menu program chain is named, and a target the
 //! disc reaches only through a comparison or a register is marked
 //! `computed`.
+//!
+//! The layouts follow libdvdread and libdvdnav as behaviour references; no
+//! code is copied.
+//!
+//! - The menu tables are the information file's `pgci_ut_t` at
+//!   `vmgm_pgci_ut` (0xc8) or `vtsm_pgci_ut` (0xd0), its `pgci_lu_t`
+//!   language units, each unit's `pgcit_t` and `pgci_srp_t` entries, and
+//!   the `pgc_t` and `cell_playback_t` they point to (`ifo_types.h`,
+//!   `ifoRead_PGCI_UT_at`, `ifoRead_PGCIT_internal`, `ifoRead_PGC`). A
+//!   menu's entry is the chain whose whole entry id is the menu type with
+//!   its entry bit set (libdvdnav `get_ID`).
+//! - The subpicture stream is the first logical stream's `subp_control`
+//!   entry, its 4:3 number on a 4:3 menu and its wide number on a 16:9 one,
+//!   stream 0 when none is present (libdvdnav `vm_get_subp_stream`, mode
+//!   0, and `vm_get_video_aspect`).
+//! - The highlight is the presentation control packet's `hli_t`: `hl_gi_t`,
+//!   `btn_colit_t` and the 36 `btni_t` (`nav_types.h`, `read_hli`). Button
+//!   `n` is slot `n - 1`, as libdvdnav's `dvdnav_get_highlight_area` takes
+//!   it, and its colour scheme is `btn_coli[btn_coln - 1]`, selected then
+//!   activated. A scheme's upper half holds the four colours and its lower
+//!   half the four contrasts, pixel value `v` in nibble `v` of each, as the
+//!   subpicture's own colour and contrast commands lay them out
+//!   (ffmpeg `decode_dvd_subtitles`).
+//! - Commands are decoded as libdvdnav's `vmEval_CMD` reads them
+//!   (`decoder.c`): the command type in the top three bits, a jump or link
+//!   by bit 60, the link and jump operands of `eval_link_instruction`,
+//!   `eval_jump_instruction` and `eval_link_subins`, and the link subset
+//!   codes of `link_cmd_t` (`decoder.h`).
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -74,8 +102,10 @@ struct Domain {
 
 /// One menu program chain, as far as a page needs it.
 struct Chain {
-    /// The menu it is the entry of, when it is one: 2 the title menu, 3
-    /// the root menu, 4 to 7 the subpicture, audio, angle and chapter menus.
+    /// The menu it is the entry of, when it is one: its entry id without
+    /// the entry bit. 2 is the title menu, 3 the root menu, 4 to 7 the
+    /// subpicture, audio, angle and chapter menus; any other value names no
+    /// menu a command can ask for.
     menu: Option<u8>,
     next: u16,
     previous: u16,
@@ -218,6 +248,7 @@ pub(super) fn read(image: &Image, source: &mut dyn MediaSource) -> Result<DiscMe
 fn domain(data: &[u8], set: u8, pointer: usize, vob: String) -> Result<Domain> {
     let attributes = data.get(0x100..0x102).ok_or(Unreadable)?;
     let (width, height) = navigation::dvd_picture([attributes[0], attributes[1]]);
+    let wide = (attributes[0] >> 2) & 3 == 3;
     let mut domain = Domain {
         set,
         vob,
@@ -259,12 +290,14 @@ fn domain(data: &[u8], set: u8, pointer: usize, vob: String) -> Result<Domain> {
             .get(at..)
             .filter(|pgc| pgc.len() >= CHAIN_HEADER)
             .ok_or(Unreadable)?;
-        domain.chains.push(chain(pgc, entry[0])?);
+        domain.chains.push(chain(pgc, entry[0], wide)?);
     }
     Ok(domain)
 }
 
-fn chain(pgc: &[u8], entry: u8) -> Result<Chain> {
+/// A program chain whose entry id is `entry`, on a menu that is 16:9 when
+/// `wide` says so.
+fn chain(pgc: &[u8], entry: u8, wide: bool) -> Result<Chain> {
     let cell_at = usize::from(u16be(pgc, 232)?);
     let cell = if pgc[3] == 0 || cell_at == 0 {
         None
@@ -277,13 +310,13 @@ fn chain(pgc: &[u8], entry: u8) -> Result<Chain> {
         Some((first, last))
     };
     let control = u32be(pgc, 28)?;
-    let stream = if control & 0x8000_0000 != 0 {
-        ((control >> 24) & 0x1f) as u8
-    } else {
-        0
+    let stream = match (control & 0x8000_0000 != 0, wide) {
+        (true, false) => ((control >> 24) & 0x1f) as u8,
+        (true, true) => ((control >> 16) & 0x1f) as u8,
+        (false, _) => 0,
     };
     Ok(Chain {
-        menu: (entry & 0x80 != 0).then_some(entry & 0x0f),
+        menu: (entry & 0x80 != 0).then_some(entry & 0x7f),
         next: u16be(pgc, 0x9c)?,
         previous: u16be(pgc, 0x9e)?,
         up: u16be(pgc, 0xa0)?,
@@ -525,7 +558,7 @@ impl Resolver<'_> {
                 0 => target(MenuTargetKind::Title, Some(FIRST_PLAY)),
                 1 => self.menu(0, command[5] & 0x0f),
                 2 => {
-                    let set = match (sub, command[4] & 0x7f) {
+                    let set = match (sub, command[4]) {
                         (8, _) | (_, 0) => domain.set,
                         (_, set) => set,
                     };

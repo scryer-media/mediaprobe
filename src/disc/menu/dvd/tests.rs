@@ -479,6 +479,7 @@ fn first_play_resume_and_moves_inside_the_chain_resolve_as_far_as_they_can() {
                     ..Pgc::default()
                 }),
                 0x83,
+                false,
             )
             .unwrap(),
         ],
@@ -636,4 +637,69 @@ fn a_unit_is_assembled_to_its_stated_size_within_the_budget() {
     );
     let mut budget = spu.len() - 1;
     assert!(assemble(&mut pending, &spu, &mut budget).is_err());
+}
+
+#[test]
+fn a_menu_is_the_chain_whose_whole_entry_id_names_it() {
+    let files = disc();
+    let pgc = pgc_bytes(&Pgc::default());
+    // 0x93 has the entry bit and a root menu's low nibble, but bit 4 set:
+    // libdvdnav's get_ID compares the whole id, so it is no root menu.
+    let domains = [Domain {
+        set: 1,
+        vob: String::new(),
+        width: 720,
+        height: 480,
+        language: None,
+        chains: vec![
+            chain(&pgc, 0x93, false).unwrap(),
+            chain(&pgc, 0x87, false).unwrap(),
+        ],
+    }];
+    let titles = navigation::dvd_titles(&files[0].1).unwrap();
+    let pages = HashMap::new();
+    let resolver = Resolver {
+        domains: &domains,
+        titles: &titles,
+        pages: &pages,
+    };
+    let here = &domains[0];
+    let resolve = |command: [u8; 8]| resolver.target(&command, here, &here.chains[0]);
+    assert_eq!(
+        resolve(jump_vtsm(1, 3)),
+        Some(MenuTarget {
+            title_set: Some(1),
+            ..to(MenuTargetKind::Menu, None)
+        })
+    );
+    assert_eq!(
+        resolve(jump_vtsm(1, 7)),
+        Some(MenuTarget {
+            title_set: Some(1),
+            ..to(MenuTargetKind::Menu, Some(2))
+        })
+    );
+    // JumpSS to a title set's menu reads the whole title set byte, as
+    // eval_jump_instruction does: 0x81 is title set 129, not 1.
+    assert_eq!(
+        resolve(jump_vtsm(0x81, 7)),
+        Some(MenuTarget {
+            title_set: Some(0x81),
+            ..to(MenuTargetKind::Menu, None)
+        })
+    );
+}
+
+#[test]
+fn a_wide_menu_shows_the_wide_subpicture_stream() {
+    // Title set 1's root menu names stream 1 for 4:3 and stream 0 for 16:9.
+    let mut files = disc();
+    let menu = read(&files);
+    assert_eq!(menu.pages[1].subpicture.as_ref().unwrap().data, unit(&RLE));
+    files[2].1[0x100] |= 0x0c;
+    let menu = read(&files);
+    assert_eq!(
+        menu.pages[1].subpicture.as_ref().unwrap().data,
+        unit(&[0; 4])
+    );
 }
