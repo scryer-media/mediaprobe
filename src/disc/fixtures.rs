@@ -853,7 +853,7 @@ fn a_dvd_cell_reports_its_place_its_joins_and_its_navigation_pack_times() {
         ("VIDEO_TS/VTS_01_1.VOB", vob),
     ]);
     let analysis = inspect(
-        &mut Cursor::new(bytes),
+        &mut Cursor::new(bytes.clone()),
         Default::default(),
         ProbeDepth::Full,
     )
@@ -864,6 +864,31 @@ fn a_dvd_cell_reports_its_place_its_joins_and_its_navigation_pack_times() {
         .iter()
         .map(|segment| segment.dvd_cell.unwrap())
         .collect();
+    // A title the probe does not sample has its cells timed all the same.
+    let unsampled = inspect(
+        &mut Cursor::new(bytes),
+        DiscSelection {
+            title_id: Some("99".into()),
+            ..Default::default()
+        },
+        ProbeDepth::Full,
+    )
+    .unwrap()
+    .disc
+    .unwrap();
+    assert!(
+        unsampled.titles[0]
+            .report
+            .warnings
+            .iter()
+            .any(|found| found.code == warning::DISC_TITLE_NOT_SAMPLED)
+    );
+    let unsampled_cells: Vec<_> = unsampled.titles[0]
+        .segments
+        .iter()
+        .map(|segment| segment.dvd_cell.unwrap())
+        .collect();
+    assert_eq!(unsampled_cells, cells);
     assert_eq!(
         cells,
         [

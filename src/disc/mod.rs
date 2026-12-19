@@ -470,6 +470,7 @@ fn inspect_image(
             !mapped[*index],
         )
     });
+    let mut timed_cells = 0;
     for index in order {
         let title = &mut disc.titles[index];
         if matches!(
@@ -480,6 +481,12 @@ fn inspect_image(
                 report = title.report.clone();
             }
             continue;
+        }
+        // Every title's cells are timed, sampled or not: a title copied
+        // later is cut to its cells by these times, and two sector reads per
+        // cell cost far less than sampling it.
+        if dvd && let Some(files) = title_files.get(&title.id) {
+            timed_cells = dvd_cell_times(source, &mut title.segments, files, timed_cells);
         }
         let mut first: Option<AnalysisDetails> = None;
         let mapped = mapped[index];
@@ -504,9 +511,6 @@ fn inspect_image(
                 "Navigation inventoried; media inspection is deferred until this title is selected or mapped",
             );
             continue;
-        }
-        if dvd && let Some(files) = title_files.get(&title.id) {
-            dvd_cell_times(source, &mut title.segments, files);
         }
         // A DVD title set has one set of stream attributes, its information
         // file's, for every cell; the first cell answers for the title, and
@@ -718,19 +722,29 @@ enum ClipProbe {
     Analyzed(Box<AnalysisDetails>),
     Encrypted,
 }
+/// The most cells of one disc whose times are read.
+const MAX_TIMED_CELLS: usize = 4096;
+
 /// Each cell's presentation start and end, from the navigation packs of its
 /// first and last video object units: two sector reads per cell. A pack
 /// that cannot be read, or that names another sector than its own, leaves
-/// the cell's times unknown.
+/// the cell's times unknown, as does every cell past [`MAX_TIMED_CELLS`] of
+/// the disc. `timed` is how many cells were timed before; the count after
+/// is returned.
 fn dvd_cell_times(
     source: &mut dyn MediaSource,
     segments: &mut [DiscSegment],
     files: &[(String, ImageFile)],
-) {
+    mut timed: usize,
+) -> usize {
     for (segment, (_, file)) in segments.iter_mut().zip(files) {
         let Some(cell) = &mut segment.dvd_cell else {
             continue;
         };
+        if timed >= MAX_TIMED_CELLS {
+            break;
+        }
+        timed += 1;
         let mut nav = |sector: u32| {
             let at = u64::from(sector.checked_sub(cell.first_sector)?) * 2048;
             let mut clip = ExtentSource::new(source, file.extents.clone()).ok()?;
@@ -746,6 +760,7 @@ fn dvd_cell_times(
             cell.end_90k = Some(end.2);
         }
     }
+    timed
 }
 
 /// A navigation pack's presentation control information: the sector it
