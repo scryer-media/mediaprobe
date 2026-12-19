@@ -1,5 +1,5 @@
 //! The public reader works without an extracted folder or media corpus.
-#![cfg(feature = "probe")]
+#![cfg(feature = "disc-reader")]
 
 use mediaprobe::DiscReader;
 use std::collections::BTreeMap;

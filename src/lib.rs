@@ -88,6 +88,9 @@
 //! - `probe` (default): the parser and the entry points above, with their
 //!   dependencies. Without it the crate holds only the data types, which
 //!   depend on serde alone, for code that stores or displays results.
+//! - `disc-reader`: [`DiscReader`] alone, for code that copies files off a
+//!   disc or device and parses nothing. It adds no dependency. `probe`
+//!   includes it.
 //! - `fuzzing`: internals for the fuzz harness. Not for applications; it
 //!   carries no stability promise.
 
@@ -120,19 +123,31 @@ mod detect;
 pub mod diagnostics;
 #[cfg(feature = "probe")]
 mod disc;
+/// Without the parser, only the reader and the filesystem inventory it
+/// builds on.
+#[cfg(all(feature = "disc-reader", not(feature = "probe")))]
+#[allow(dead_code)]
+mod disc {
+    mod image;
+    mod reader;
+    pub use reader::DiscReader;
+}
 #[cfg(feature = "probe")]
 mod packets;
 #[cfg(feature = "probe")]
 mod raw;
 #[cfg(feature = "probe")]
 mod scan;
-#[cfg(feature = "probe")]
+#[cfg(feature = "disc-reader")]
+#[cfg_attr(not(feature = "probe"), allow(dead_code))]
 mod source;
 #[cfg(feature = "probe")]
 mod tags;
 
+#[cfg(feature = "disc-reader")]
+pub use disc::DiscReader;
 #[cfg(feature = "probe")]
-pub use disc::{DiscFolder, DiscFolderEntry, DiscReader};
+pub use disc::{DiscFolder, DiscFolderEntry};
 pub use model::*;
 #[cfg(feature = "probe")]
 pub use packets::{

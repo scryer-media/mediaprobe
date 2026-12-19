@@ -249,6 +249,22 @@ jobs:
         run: cargo nextest run --locked --no-default-features --no-fail-fast
       - name: Doctests
         run: cargo test --doc --locked --no-default-features --no-fail-fast
+      # The disc reader without the parser: the same lean graph.
+      - name: Build, disc reader only
+        run: cargo build --locked --no-default-features --features disc-reader
+      - name: Lints, disc reader only
+        run: cargo clippy --locked --no-default-features --features disc-reader --all-targets -- -D warnings
+      - name: Only serde in the disc reader's dependency graph
+        run: |
+          set -eu
+          deps="$(cargo tree --locked --no-default-features --features disc-reader -e normal --prefix none --format '{p}' | awk '{print $1}' | sort -u | grep -vxE 'mediaprobe|serde|serde_core|serde_derive|proc-macro2|quote|syn|unicode-ident' || true)"
+          if [ -n "$deps" ]; then
+            echo "the disc reader pulls in more than serde:" >&2
+            echo "$deps" >&2
+            exit 1
+          fi
+      - name: Tests, disc reader only
+        run: cargo nextest run --locked --no-default-features --features disc-reader --no-fail-fast
 
   msrv:
     name: msrv
