@@ -681,14 +681,12 @@ pub(super) fn dvd_title(
         }
         let commands = bounded(pgc, command_at, 8 + count * 8)?;
         regions.push((command_at, commands.len()));
-        let commands = &commands[8..];
-        if commands[..pre * 8].iter().any(|byte| *byte != 0)
-            || commands[(pre + post) * 8..].iter().any(|byte| *byte != 0)
-            || commands[pre * 8..(pre + post) * 8]
-                .as_chunks::<8>()
-                .0
+        let commands = commands[8..].as_chunks::<8>().0;
+        if !dvd_commands_keep_cells(&commands[..pre], DvdCommandBlock::Pre)
+            || !dvd_commands_keep_cells(&commands[pre..pre + post], DvdCommandBlock::Post)
+            || commands[pre + post..]
                 .iter()
-                .any(|command| !dvd_terminal_post_command(command))
+                .any(|command| *command != [0; 8])
         {
             title.report.status = ProbeStatus::Unsupported;
             warning(
@@ -807,17 +805,49 @@ pub(super) fn dvd_title(
     Ok((title, selected))
 }
 
-// Recognize only unconditional post-title exits. No VM registers, conditions,
-// calls, title jumps, or menu code are evaluated to construct the timeline.
-fn dvd_terminal_post_command(command: &[u8]) -> bool {
-    match command {
-        [0, 0, 0, 0, 0, 0, 0, 0] | [0x30, 1, 0, 0, 0, 0, 0, 0] => true,
-        [0x30, 6, 0, 0, 0, 0x42, 0, 0] => true, // VMGM title menu
-        [0x30, 6, 0, title, set, menu, 0, 0] => {
-            (1..=99).contains(title) && (1..=99).contains(set) && (0x83..=0x87).contains(menu)
+/// Where a program chain's commands run: before its first cell or after its
+/// last.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DvdCommandBlock {
+    Pre,
+    Post,
+}
+
+/// Whether `commands` leave the chain's cells and their order as authored:
+/// every command is decoded and none can link within the chain or to another
+/// one. Register sets, stream selection, no-ops, breaks and forward gotos
+/// inside the block are kept in either block; a jump or call that leaves the
+/// title (exit, another title, a menu) only after the cells have played. No
+/// condition is evaluated: each command is judged as if it runs.
+fn dvd_commands_keep_cells(commands: &[[u8; 8]], block: DvdCommandBlock) -> bool {
+    commands.iter().enumerate().all(|(at, command)| {
+        let line = at + 1;
+        let link = command[7] & 0x1f;
+        match command[0] >> 5 {
+            // Special: no-op, goto a later line of this block, break.
+            0 => match command[1] & 0x0f {
+                0 | 2 => true,
+                1 => (line + 1..=commands.len()).contains(&usize::from(command[7])),
+                _ => false,
+            },
+            // Jump and call: exit (1), title (2), title of this set (3), part
+            // of a title of this set (5), system space (6), call system
+            // space (8). Links (bit 60 clear) are held.
+            1 => {
+                block == DvdCommandBlock::Post
+                    && command[0] & 0x10 != 0
+                    && matches!(command[1] & 0x0f, 1 | 2 | 3 | 5 | 6 | 8)
+            }
+            // System set: stream (1), navigation timer (2), register mode (3)
+            // and button (6), each without a link.
+            2 => matches!(command[0] & 0x0f, 1 | 3 | 6) && link == 0,
+            // Set, with a link only when bits 51..48 say so.
+            3 => command[1] & 0x0f == 0,
+            // Set and compare, whose link subinstruction always runs.
+            4..=6 => link == 0,
+            _ => false,
         }
-        _ => false,
-    }
+    })
 }
 
 fn dvd_streams(data: &[u8], pgc: &[u8]) -> Result<Vec<crate::StreamDetail>> {

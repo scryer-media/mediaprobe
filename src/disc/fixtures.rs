@@ -692,29 +692,119 @@ fn dvd_commands(vts: &mut [u8], pre: u16, post: u16, cell: u16, command: [u8; 8]
     vts[at + 8..at + 16].copy_from_slice(&command);
 }
 
+/// The chain's command table with these pre, post and cell commands.
+fn dvd_command_table(vts: &mut [u8], pre: &[[u8; 8]], post: &[[u8; 8]], cell: &[[u8; 8]]) {
+    let count = pre.len() + post.len() + cell.len();
+    be32(vts, 4100, 335 + 8 * count as u32);
+    be16(vts, 4112 + 228, 312);
+    let at = 4112 + 312;
+    be16(vts, at, pre.len() as u16);
+    be16(vts, at + 2, post.len() as u16);
+    be16(vts, at + 4, cell.len() as u16);
+    for (index, command) in pre.iter().chain(post).chain(cell).enumerate() {
+        vts[at + 8 + index * 8..at + 16 + index * 8].copy_from_slice(command);
+    }
+}
+
+/// Whether the title is held for its commands.
+fn dvd_title_held(pre: &[[u8; 8]], post: &[[u8; 8]], cell: &[[u8; 8]]) -> bool {
+    let (vmg, mut vts) = dvd_navigation();
+    dvd_command_table(&mut vts, pre, post, cell);
+    let reference = navigation::dvd_titles(&vmg).unwrap().remove(0);
+    let (title, _) = navigation::dvd_title(&vts, &reference).unwrap();
+    let held = title
+        .report
+        .warnings
+        .iter()
+        .any(|warning| warning.code == "dvd_pgc_commands");
+    assert_eq!(held, title.report.status == ProbeStatus::Unsupported);
+    if !held {
+        assert_eq!(title.segments.len(), 2);
+    }
+    held
+}
+
+const MENU: [u8; 8] = [0x30, 6, 0, 0, 0, 0x42, 0, 0];
+
 #[test]
-fn dvd_playback_commands_remain_explicitly_unsupported() {
-    let menu = [0x30, 6, 0, 0, 0, 0x42, 0, 0];
-    for (pre, post, cell, command) in [
-        (1, 0, 0, menu),
-        (0, 0, 1, menu),
-        (0, 1, 0, [0x30, 0x26, 0, 0, 0, 0x42, 0, 0]), // conditional menu
-        (0, 1, 0, [0x30, 2, 0, 0, 0, 1, 0, 0]),       // another title
-        (0, 1, 0, [0x30, 8, 0, 0, 0, 0x42, 0, 0]),    // menu call with resume
-        (0, 1, 0, [0, 1, 0, 0, 0, 0, 0, 1]),          // command loop
+fn dvd_commands_that_leave_the_cells_as_authored_keep_the_title() {
+    let set_register = [0x71, 0, 0, 3, 0, 0, 0, 0];
+    let compare_set = [0x61, 0, 0, 3, 0, 0x92, 0, 0];
+    let audio_stream = [0x51, 0, 0, 0, 0x80, 0, 0, 0];
+    let subpicture_stream = [0x51, 0, 0, 0, 0, 0x40, 0, 0];
+    let angle = [0x51, 0, 0, 0, 0, 0, 0x81, 0];
+    let button = [0x56, 0, 0, 0, 0x04, 0, 0, 0];
+    let set_and_compare = [0x80, 0x21, 0, 3, 0, 1, 0, 0];
+    let break_block = [0, 2, 0, 0, 0, 0, 0, 0];
+    for pre in [
+        set_register,
+        compare_set,
+        audio_stream,
+        subpicture_stream,
+        angle,
+        button,
+        set_and_compare,
+        break_block,
     ] {
-        let (vmg, mut vts) = dvd_navigation();
-        dvd_commands(&mut vts, pre, post, cell, command);
-        let reference = navigation::dvd_titles(&vmg).unwrap().remove(0);
-        let (title, _) = navigation::dvd_title(&vts, &reference).unwrap();
-        assert_eq!(title.report.status, ProbeStatus::Unsupported, "{command:?}");
-        assert!(
-            title
-                .report
-                .warnings
-                .iter()
-                .any(|warning| warning.code == "dvd_pgc_commands")
-        );
+        assert!(!dvd_title_held(&[pre], &[], &[]), "{pre:?}");
+        assert!(!dvd_title_held(&[], &[pre], &[]), "{pre:?}");
+    }
+    // A conditional goto forward over a stream selection, to a register set.
+    let pre = [[0, 0xa1, 0, 6, 0, 1, 0, 3], audio_stream, set_register];
+    assert!(!dvd_title_held(&pre, &[], &[]));
+    for post in [
+        [0x30, 1, 0, 0, 0, 0, 0, 0],       // exit
+        [0x30, 2, 0, 0, 0, 1, 0, 0],       // another title
+        [0x30, 3, 0, 0, 0, 2, 0, 0],       // a title of this set
+        [0x30, 5, 0, 1, 0, 2, 0, 0],       // a part of a title of this set
+        [0x30, 0x26, 0, 0, 0, 0x42, 0, 0], // conditional menu
+        [0x30, 8, 0, 0, 1, 0x83, 0, 0],    // menu call with resume
+    ] {
+        assert!(!dvd_title_held(&[], &[set_register, post], &[]), "{post:?}");
+    }
+}
+
+#[test]
+fn dvd_commands_that_can_change_which_cells_play_hold_the_title() {
+    let link_next_cell = [0x20, 1, 0, 0, 0, 0, 0, 2];
+    let link_chain = [0x20, 4, 0, 0, 0, 0, 0, 2];
+    let link_program = [0x20, 6, 0, 0, 0, 0, 0, 2];
+    let link_cell = [0x20, 7, 0, 0, 0, 0, 0, 2];
+    let set_then_link = [0x71, 1, 0, 3, 0, 0, 0, 2];
+    let stream_then_link = [0x51, 0, 0, 0, 0x80, 0, 0, 5];
+    let compare_then_link = [0xa0, 0x21, 0, 3, 0, 1, 0, 9];
+    let timer = [0x52, 0, 0, 0x10, 0, 2, 0, 0];
+    let parental = [0, 3, 0, 0, 0, 0, 0, 1];
+    let undecoded = [0xe0, 0, 0, 0, 0, 0, 0, 0];
+    for command in [
+        link_next_cell,
+        link_chain,
+        link_program,
+        link_cell,
+        set_then_link,
+        stream_then_link,
+        compare_then_link,
+        timer,
+        parental,
+        undecoded,
+    ] {
+        for (pre, post) in [(&[command][..], &[][..]), (&[], &[command])] {
+            assert!(dvd_title_held(pre, post, &[]), "{command:?}");
+        }
+    }
+    // A jump before the cells may skip them.
+    assert!(dvd_title_held(&[MENU], &[], &[]));
+    // Any cell command.
+    assert!(dvd_title_held(&[], &[], &[MENU]));
+    // A goto that loops, that goes back, or that leaves the block.
+    let set_register = [0x71, 0, 0, 3, 0, 0, 0, 0];
+    for pre in [
+        vec![[0, 1, 0, 0, 0, 0, 0, 1]],
+        vec![set_register, [0, 1, 0, 0, 0, 0, 0, 1]],
+        vec![[0, 1, 0, 0, 0, 0, 0, 3], set_register],
+        vec![[0, 1, 0, 0, 0, 0, 0, 0], set_register],
+    ] {
+        assert!(dvd_title_held(&pre, &[], &[]), "{pre:?}");
     }
 }
 
