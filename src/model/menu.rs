@@ -84,8 +84,8 @@ pub struct MenuProgramChain {
     pub title_set: u8,
     /// Its number among that domain's menu program chains, from 1.
     pub number: u16,
-    /// The language unit it is read from, as a two-letter code; the first
-    /// unit is read, and `None` when its code is not a language.
+    /// The language unit it is read from, as a two-letter code; `None` when
+    /// its code is not a language.
     pub language: Option<String>,
 }
 

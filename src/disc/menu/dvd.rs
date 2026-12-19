@@ -4,8 +4,10 @@
 //! A page is a menu program chain whose first cell carries a highlight in
 //! its navigation packs: its buttons' rectangles, highlight colours and
 //! commands. The subpicture the buttons are drawn from is the first
-//! complete unit of the chain's subpicture stream in that cell. Only the
-//! first language unit of each domain is read.
+//! complete unit of the chain's subpicture stream in that cell. Each domain
+//! reads one language unit: the one in the caller's menu language when the
+//! domain has it, else the first, as a player does with the menu language
+//! it is set to (libdvdnav `get_MENU_PGCIT` with SPRM 0).
 //!
 //! Each button's command is resolved without running it: a jump or link
 //! to a title, a chapter or a menu program chain is named, and a target the
@@ -134,7 +136,11 @@ struct Slot {
 }
 
 /// Reads the menus of the DVD in `image`.
-pub(super) fn read(image: &Image, source: &mut dyn MediaSource) -> Result<DiscMenu> {
+pub(super) fn read(
+    image: &Image,
+    source: &mut dyn MediaSource,
+    language: Option<&str>,
+) -> Result<DiscMenu> {
     let mut navigation_budget = crate::disc::NAVIGATION_BUDGET;
     let vmg = image.files.get("VIDEO_TS/VIDEO_TS.IFO").ok_or(Unreadable)?;
     let vmg = crate::disc::read_navigation(source, vmg, &mut navigation_budget)?;
@@ -145,7 +151,13 @@ pub(super) fn read(image: &Image, source: &mut dyn MediaSource) -> Result<DiscMe
     if sets.len() > TITLE_SET_LIMIT {
         return Err(Unreadable);
     }
-    let mut domains = vec![domain(&vmg, 0, 0xc8, "VIDEO_TS/VIDEO_TS.VOB".into())?];
+    let mut domains = vec![domain(
+        &vmg,
+        0,
+        0xc8,
+        "VIDEO_TS/VIDEO_TS.VOB".into(),
+        language,
+    )?];
     for set in sets {
         let file = image
             .files
@@ -160,6 +172,7 @@ pub(super) fn read(image: &Image, source: &mut dyn MediaSource) -> Result<DiscMe
             set,
             0xd0,
             format!("VIDEO_TS/VTS_{set:02}_0.VOB"),
+            language,
         )?);
     }
 
@@ -245,8 +258,15 @@ pub(super) fn read(image: &Image, source: &mut dyn MediaSource) -> Result<DiscMe
 }
 
 /// The menu domain of the information file `data`, whose menu program chain
-/// table's sector is at `pointer`.
-fn domain(data: &[u8], set: u8, pointer: usize, vob: String) -> Result<Domain> {
+/// table's sector is at `pointer`, in the language unit of `language` when
+/// the table has one, else its first.
+fn domain(
+    data: &[u8],
+    set: u8,
+    pointer: usize,
+    vob: String,
+    language: Option<&str>,
+) -> Result<Domain> {
     let attributes = data.get(0x100..0x102).ok_or(Unreadable)?;
     let (width, height) = navigation::dvd_picture([attributes[0], attributes[1]]);
     let wide = (attributes[0] >> 2) & 3 == 3;
@@ -269,7 +289,16 @@ fn domain(data: &[u8], set: u8, pointer: usize, vob: String) -> Result<Domain> {
     if units > LANGUAGE_UNIT_LIMIT {
         return Err(Unreadable);
     }
-    let unit = table.get(8..16).ok_or(Unreadable)?;
+    let listed = table
+        .get(8..8 + units * 8)
+        .ok_or(Unreadable)?
+        .as_chunks::<8>()
+        .0;
+    let wanted = language.map(str::as_bytes);
+    let unit = listed
+        .iter()
+        .find(|unit| wanted.is_some_and(|wanted| unit[..2].eq_ignore_ascii_case(wanted)))
+        .unwrap_or(&listed[0]);
     domain.language = navigation::dvd_language(&unit[..2]);
     let start = u32be(unit, 4)? as usize;
     if start < 8 + units * 8 {

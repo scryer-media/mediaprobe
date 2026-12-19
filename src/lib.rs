@@ -505,7 +505,7 @@ pub fn probe_disc(
 ///
 /// A DVD's pages are its menu program chains whose first cell shows
 /// buttons, from the first language unit of the video manager and of each
-/// title set. A button carries its rectangle, its highlight colours and the
+/// title set ([`read_disc_menu_in`] picks another). A button carries its rectangle, its highlight colours and the
 /// target of its command, and the page the subpicture it is drawn from
 /// (8 MiB of each cell read, 36 buttons a page). A jump or link to a title,
 /// chapter or menu is resolved; one taken only after a comparison or a
@@ -517,7 +517,17 @@ pub fn probe_disc(
 /// held for one menu), reports [`DiscMenuStatus::Unreadable`].
 #[cfg(feature = "probe")]
 pub fn read_disc_menu(folder: &mut dyn DiscFolder) -> DiscMenu {
-    disc::read_menu(folder)
+    disc::read_menu(folder, None)
+}
+
+/// [`read_disc_menu`], with a DVD's pages taken from the language unit of
+/// `language`, a two-letter ISO 639-1 code compared without case, in each
+/// domain that has one, and from the first unit in a domain that does not,
+/// as a player set to that menu language shows them. A Blu-ray's menu does
+/// not depend on it.
+#[cfg(feature = "probe")]
+pub fn read_disc_menu_in(folder: &mut dyn DiscFolder, language: &str) -> DiscMenu {
+    disc::read_menu(folder, Some(language))
 }
 
 /// Probes a disc stored as a folder of files (a `BDMV` or `VIDEO_TS` tree),

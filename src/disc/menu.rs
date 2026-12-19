@@ -93,19 +93,20 @@ fn status(status: DiscMenuStatus) -> DiscMenu {
     }
 }
 
-/// Reads the menu of the disc in `folder`.
-pub(crate) fn read(folder: &mut dyn DiscFolder) -> DiscMenu {
-    read_menu(folder).unwrap_or_else(|Unreadable| status(DiscMenuStatus::Unreadable))
+/// Reads the menu of the disc in `folder`, a DVD's in its `language` unit
+/// when it has one.
+pub(crate) fn read(folder: &mut dyn DiscFolder, language: Option<&str>) -> DiscMenu {
+    read_menu(folder, language).unwrap_or_else(|Unreadable| status(DiscMenuStatus::Unreadable))
 }
 
-fn read_menu(folder: &mut dyn DiscFolder) -> Result<DiscMenu> {
+fn read_menu(folder: &mut dyn DiscFolder, language: Option<&str>) -> Result<DiscMenu> {
     let (image, source) = folder::open(folder)?;
     let mut source = BoundedSource::new(source, READ_BUDGET).with_io_limit(IO_LIMIT);
     let source: &mut dyn MediaSource = &mut source;
     if !image.files.contains_key("BDMV/INDEX.BDMV")
         && image.files.contains_key("VIDEO_TS/VIDEO_TS.IFO")
     {
-        return dvd::read(&image, source);
+        return dvd::read(&image, source, language);
     }
     let Some(index) = image.files.get("BDMV/INDEX.BDMV") else {
         return Ok(status(DiscMenuStatus::None));

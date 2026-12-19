@@ -49,21 +49,30 @@ fn pgc_bytes(pgc: &Pgc) -> Vec<u8> {
 
 /// A menu program chain table with one language unit, `en`.
 fn pgci_ut(chains: &[Pgc]) -> Vec<u8> {
-    let mut unit = vec![0; 8 + chains.len() * 8];
-    be16(&mut unit, 0, chains.len() as u16);
-    for (index, chain) in chains.iter().enumerate() {
-        let at = unit.len() as u32;
-        unit[8 + index * 8] = chain.entry;
-        be32(&mut unit, 8 + index * 8 + 4, at);
-        unit.extend(pgc_bytes(chain));
+    pgci_units(&[(b"en", chains)])
+}
+
+/// A menu program chain table with a language unit of each language and
+/// its chains.
+fn pgci_units(units: &[(&[u8; 2], &[Pgc])]) -> Vec<u8> {
+    let mut table = vec![0; 8 + units.len() * 8];
+    be16(&mut table, 0, units.len() as u16);
+    for (index, (language, chains)) in units.iter().enumerate() {
+        let mut unit = vec![0; 8 + chains.len() * 8];
+        be16(&mut unit, 0, chains.len() as u16);
+        for (index, chain) in chains.iter().enumerate() {
+            let at = unit.len() as u32;
+            unit[8 + index * 8] = chain.entry;
+            be32(&mut unit, 8 + index * 8 + 4, at);
+            unit.extend(pgc_bytes(chain));
+        }
+        let last = unit.len() as u32 - 1;
+        be32(&mut unit, 4, last);
+        table[8 + index * 8..][..2].copy_from_slice(*language);
+        let start = table.len() as u32;
+        be32(&mut table, 8 + index * 8 + 4, start);
+        table.extend(unit);
     }
-    let last = unit.len() as u32 - 1;
-    be32(&mut unit, 4, last);
-    let mut table = vec![0; 16];
-    be16(&mut table, 0, 1);
-    table[8..10].copy_from_slice(b"en");
-    be32(&mut table, 12, 16);
-    table.extend(unit);
     let last = table.len() as u32 - 1;
     be32(&mut table, 4, last);
     table
@@ -701,5 +710,40 @@ fn a_wide_menu_shows_the_wide_subpicture_stream() {
     assert_eq!(
         menu.pages[1].subpicture.as_ref().unwrap().data,
         unit(&[0; 4])
+    );
+}
+
+#[test]
+fn the_menu_language_unit_is_the_callers_when_listed_and_else_the_first() {
+    // The video manager lists French first, its title menu its only chain,
+    // then German, a chain of commands before the title menu.
+    let title_menu = Pgc {
+        entry: 0x82,
+        cell: Some((0, 1)),
+        ..Pgc::default()
+    };
+    let mut files = disc();
+    let vmg = &mut files[0].1;
+    vmg.truncate(4096);
+    let mut table = pgci_units(&[
+        (b"fr", &[title_menu.clone()]),
+        (b"de", &[Pgc::default(), title_menu]),
+    ]);
+    table.resize(table.len().next_multiple_of(2048), 0);
+    vmg.extend(table);
+    let chain = |menu: DiscMenu| {
+        let chain = menu.pages[0].program_chain.clone().unwrap();
+        (chain.language, chain.number)
+    };
+    let in_language = |language| crate::read_disc_menu_in(&mut MemoryFolder::new(&files), language);
+    assert_eq!(chain(read(&files)), (Some("fr".into()), 1));
+    assert_eq!(chain(in_language("de")), (Some("de".into()), 2));
+    assert_eq!(chain(in_language("DE")), (Some("de".into()), 2));
+    assert_eq!(chain(in_language("ja")), (Some("fr".into()), 1));
+    // The title set lists English only: its pages stay in English.
+    let menu = in_language("de");
+    assert_eq!(
+        menu.pages[1].program_chain.as_ref().unwrap().language,
+        Some("en".into())
     );
 }
