@@ -3,6 +3,18 @@
 All notable changes to this project are documented in this file. Each heading
 is a released version.
 
+## 0.4.2 - 2026-12-18
+
+- `DiscReader` lists and reads the files of an ISO 9660 or UDF disc image or
+  device through one seekable reader. It builds the inventory once,
+  `files` yields each path with its length, `read_at` reads a file's bytes
+  on request, and `volume_label` gives the volume's label. Give `open` the
+  medium's capacity, since a device's file length can be zero; zero asks the
+  reader for its length. The inventory is bounded to 256 MiB of metadata
+  and 262,144 reads and seeks (`io::ErrorKind::FileTooLarge`).
+- New feature `disc-reader` builds `DiscReader` alone, without the parser
+  and with no added dependency. `probe` includes it.
+
 ## 0.4.1 - 2026-12-18
 
 - `packets` reads the sample index of an MP4 or QuickTime file and yields
