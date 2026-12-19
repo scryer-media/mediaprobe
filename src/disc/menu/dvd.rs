@@ -115,6 +115,8 @@ struct Domain {
     height: u16,
     language: Option<String>,
     chains: Vec<Chain>,
+    /// The first chain that is the entry of each menu, by menu.
+    entries: [Option<usize>; 128],
 }
 
 /// One menu program chain, as far as a page needs it.
@@ -168,12 +170,15 @@ pub(super) fn read(
     if sets.len() > TITLE_SET_LIMIT {
         return Err(Unreadable);
     }
+    // What the chains hold is charged too: many entries may name one chain.
+    let mut budget = MENU_BYTES;
     let mut domains = vec![domain(
         &vmg,
         0,
         0xc8,
         "VIDEO_TS/VIDEO_TS.VOB".into(),
         language,
+        &mut budget,
     )?];
     for set in sets {
         let file = image
@@ -190,10 +195,10 @@ pub(super) fn read(
             0xd0,
             format!("VIDEO_TS/VTS_{set:02}_0.VOB"),
             language,
+            &mut budget,
         )?);
     }
 
-    let mut budget = MENU_BYTES;
     let mut found = Vec::new();
     for (at, domain) in domains.iter().enumerate() {
         let Some(file) = image.files.get(&domain.vob) else {
@@ -285,6 +290,7 @@ fn domain(
     pointer: usize,
     vob: String,
     language: Option<&str>,
+    budget: &mut usize,
 ) -> Result<Domain> {
     let attributes = data.get(0x100..0x102).ok_or(Unreadable)?;
     let (width, height) = navigation::dvd_picture([attributes[0], attributes[1]]);
@@ -296,6 +302,7 @@ fn domain(
         height,
         language: None,
         chains: Vec::new(),
+        entries: [None; 128],
     };
     if u32be(data, pointer)? == 0 {
         return Ok(domain);
@@ -339,9 +346,28 @@ fn domain(
             .get(at..)
             .filter(|pgc| pgc.len() >= CHAIN_HEADER)
             .ok_or(Unreadable)?;
-        domain.chains.push(chain(pgc, entry[0], wide)?);
+        let chain = chain(pgc, entry[0], wide)?;
+        charge(
+            budget,
+            size_of::<Chain>() + chain.palette.len() + chain.pre.len() * 8,
+        )?;
+        domain.chains.push(chain);
     }
-    Ok(domain)
+    Ok(domain.indexed())
+}
+
+impl Domain {
+    /// The domain with each menu's entry chain found once, so a command
+    /// that asks for a menu finds it without a walk over the chains.
+    fn indexed(mut self) -> Self {
+        self.entries = [None; 128];
+        for (at, chain) in self.chains.iter().enumerate() {
+            if let Some(menu) = chain.menu {
+                self.entries[usize::from(menu)].get_or_insert(at);
+            }
+        }
+        self
+    }
 }
 
 /// A program chain whose entry id is `entry`, on a menu that is 16:9 when
@@ -685,12 +711,7 @@ impl Resolver<'_> {
             .domains
             .iter()
             .find(|domain| domain.set == set)
-            .and_then(|domain| {
-                domain
-                    .chains
-                    .iter()
-                    .position(|chain| chain.menu == Some(menu))
-            });
+            .and_then(|domain| domain.entries.get(usize::from(menu)).copied().flatten());
         match number {
             Some(at) => self.chain(set, at as u16 + 1),
             None => MenuTarget {

@@ -17,6 +17,7 @@
 //! the path does after it has played something other than a playlist (a
 //! jump to a menu, a computed jump) ends the run and is not a target.
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 
 use crate::{MenuTarget, MenuTargetKind};
@@ -95,6 +96,12 @@ const GENERAL_REGISTERS: u32 = 4096;
 const STEP_LIMIT: usize = 4096;
 /// Paths one button's walk may hold open at once.
 const OPEN_PATH_LIMIT: usize = 256;
+/// Registers one path holds a known value for; a register set past them
+/// stays unknown, so a path's state, and a step's cost, stay small.
+const REGISTER_LIMIT: usize = 64;
+/// Steps every button of one menu may take between them, in one pass over
+/// its buttons.
+pub(super) const MENU_STEP_LIMIT: usize = 1 << 20;
 /// Targets one button reports.
 pub(super) const TARGET_LIMIT: usize = 64;
 /// Playlists one run reports.
@@ -115,6 +122,10 @@ pub(super) struct Disc<'a> {
     pub menus: &'a BTreeSet<u32>,
     pub top_menu: bool,
     pub first_play: bool,
+    /// Steps the buttons still to be followed may take, from
+    /// [`MENU_STEP_LIMIT`]; a button walked once they are spent is cut
+    /// short as one past [`STEP_LIMIT`] is.
+    pub steps: &'a Cell<usize>,
 }
 
 impl Disc<'_> {
@@ -189,7 +200,10 @@ impl Path {
             (Ok(at), None) => {
                 self.registers.remove(at);
             }
-            (Err(at), Some(value)) => self.registers.insert(at, (register, value)),
+            (Err(at), Some(value)) if self.registers.len() < REGISTER_LIMIT => {
+                self.registers.insert(at, (register, value));
+            }
+            (Err(_), Some(_)) => {}
             (Err(_), None) => {}
         }
     }
@@ -415,7 +429,9 @@ pub(super) fn button_targets(commands: &[Command], disc: &Disc<'_>) -> Vec<MenuT
         let mut repeated = false;
         loop {
             steps += 1;
-            if steps > STEP_LIMIT || outcomes.len() >= TARGET_LIMIT {
+            let spent = disc.steps.get() == 0;
+            disc.steps.set(disc.steps.get().saturating_sub(1));
+            if steps > STEP_LIMIT || spent || outcomes.len() >= TARGET_LIMIT {
                 // What is left is not followed; say so once. A run cut short
                 // is not known to end where it was cut.
                 let mut outcome = path.outcome();
@@ -657,6 +673,7 @@ pub(super) mod tests {
             menus: &NO_MENUS,
             top_menu: true,
             first_play: true,
+            steps: Box::leak(Box::new(Cell::new(usize::MAX))),
         }
     }
 
@@ -1157,6 +1174,60 @@ pub(super) mod tests {
                 .collect::<Vec<_>>(),
             [Some(1), Some(2)]
         );
+    }
+
+    #[test]
+    fn registers_past_the_register_bound_stay_unknown() {
+        let mut commands: Vec<[u8; 12]> = (0..200).map(|register| set(register, 1)).collect();
+        commands.push(jump_title_in(10));
+        assert_eq!(
+            button_targets(&decoded(&commands), &disc(&[])),
+            [MenuTarget {
+                kind: MenuTargetKind::Title,
+                number: Some(1),
+                ..Default::default()
+            }]
+        );
+        commands.pop();
+        commands.push(jump_title_in(150));
+        let targets = button_targets(&decoded(&commands), &disc(&[]));
+        assert_eq!(targets.len(), 1);
+        assert_eq!(
+            (targets[0].kind, targets[0].number, targets[0].computed),
+            (MenuTargetKind::Title, None, true)
+        );
+    }
+
+    #[test]
+    fn a_menu_s_buttons_share_one_step_budget() {
+        let mut commands: Vec<[u8; 12]> = (0..10).map(|register| set(register, 1)).collect();
+        commands.push(jump_title(1));
+        let commands = decoded(&commands);
+        let title = [MenuTarget {
+            kind: MenuTargetKind::Title,
+            number: Some(1),
+            ..Default::default()
+        }];
+        let steps = Cell::new(100);
+        let roomy = Disc {
+            steps: &steps,
+            ..disc(&[])
+        };
+        assert_eq!(button_targets(&commands, &roomy), title);
+        // Each command was one step from the budget the buttons share.
+        assert_eq!(steps.get(), 100 - 11);
+        let steps = Cell::new(5);
+        let spent = Disc {
+            steps: &steps,
+            ..disc(&[])
+        };
+        let cut = button_targets(&commands, &spent);
+        assert_ne!(cut, title);
+        assert!(cut.iter().all(|target| target.computed), "{cut:?}");
+        assert_eq!(steps.get(), 0);
+        // Once it is spent, every later button is cut at its first step.
+        let later = button_targets(&decoded(&[jump_title(1)]), &spent);
+        assert!(later.iter().all(|target| target.computed), "{later:?}");
     }
 
     #[test]

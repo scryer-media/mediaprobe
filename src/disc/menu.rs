@@ -13,6 +13,7 @@
 //! (`_decode_interactive_composition`, `_decode_page`, `_decode_bog`,
 //! `_decode_button`); no code is copied.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::{Seek, SeekFrom};
 use std::ops::RangeInclusive;
@@ -146,6 +147,7 @@ fn read_menu(folder: &mut dyn DiscFolder, language: Option<&str>) -> Result<Disc
         .map(|entry| entry.movie_object.map(usize::from))
         .collect();
     let no_menus = BTreeSet::new();
+    let steps = Cell::new(hdmv::MENU_STEP_LIMIT);
     let disc = hdmv::Disc {
         objects: &objects,
         titles: index.titles.len() as u32,
@@ -153,6 +155,7 @@ fn read_menu(folder: &mut dyn DiscFolder, language: Option<&str>) -> Result<Disc
         menus: &no_menus,
         top_menu: index.top_menu.is_some(),
         first_play: index.first_play.is_some(),
+        steps: &steps,
     };
     let mut walk = Walk {
         image: &image,
@@ -214,8 +217,11 @@ fn read_menu(folder: &mut dyn DiscFolder, language: Option<&str>) -> Result<Disc
         .iter()
         .filter_map(|(number, group)| group.map(|_| *number))
         .collect();
+    // The second pass has a budget of its own.
+    let steps = Cell::new(hdmv::MENU_STEP_LIMIT);
     let disc = hdmv::Disc {
         menus: &menus,
+        steps: &steps,
         ..disc
     };
     for group in &mut groups {
@@ -356,11 +362,12 @@ fn number_pages(groups: Vec<Group>) -> Vec<MenuPage> {
     let mut pages = Vec::new();
     for group in groups {
         let first = pages.len();
+        // Only pages within [`PAGE_LIMIT`] are kept, and only they are named.
         let ids: BTreeMap<u8, u8> = group
             .pages
             .iter()
             .enumerate()
-            .map(|(at, page)| (page.id, (first + at) as u8))
+            .filter_map(|(at, page)| Some((page.id, u8::try_from(first + at).ok()?)))
             .collect();
         for (at, mut page) in group.pages.into_iter().enumerate() {
             if first + at >= PAGE_LIMIT {
@@ -826,7 +833,7 @@ fn object_image(
     }
     let pixels = usize::from(width) * usize::from(height);
     charge(budget, pixels + PALETTE_BYTES)?;
-    let Some(pixels) = run_length_decode(&object[7..], pixels) else {
+    let Some(pixels) = run_length_decode(&object[7..], pixels, usize::from(height)) else {
         return Ok(None);
     };
     Ok(Some(MenuImage {
@@ -839,8 +846,11 @@ fn object_image(
 
 /// Decodes an object's run-length coded pixels; `None` unless they come to
 /// exactly `count` pixels. Line ends are not needed to place pixels, since
-/// every line is the image's width.
-fn run_length_decode(mut coded: &[u8], count: usize) -> Option<Vec<u8>> {
+/// every line is the image's width, but a code that places no pixel is one
+/// and there are no more of them than the image's `lines`: every code then
+/// places a pixel or ends one of those lines, so the work is bounded by the
+/// image's size whatever its coded length.
+fn run_length_decode(mut coded: &[u8], count: usize, mut lines: usize) -> Option<Vec<u8>> {
     let mut pixels = Vec::with_capacity(count);
     while let [first, rest @ ..] = coded {
         coded = rest;
@@ -870,6 +880,10 @@ fn run_length_decode(mut coded: &[u8], count: usize) -> Option<Vec<u8>> {
             };
             (run, colour)
         };
+        if run == 0 {
+            lines = lines.checked_sub(1)?;
+            continue;
+        }
         if pixels.len() + run > count {
             return None;
         }

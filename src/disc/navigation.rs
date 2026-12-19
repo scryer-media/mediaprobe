@@ -1904,6 +1904,46 @@ mod tests {
     }
 
     #[test]
+    fn a_playlist_cut_short_or_lying_about_its_counts_is_refused_without_a_panic() {
+        let mut angled = vec![2, 0];
+        angled.extend_from_slice(b"00009M2TS\0");
+        angled.extend(full_table(0x1100));
+        let whole = mpls(
+            &[
+                item("00001", 0x10, &angled),
+                item("00002", 0, &full_table(0x1101)),
+            ],
+            &[subpath(5, &[sub_item(&["00003", "00004"])])],
+        );
+        assert!(playlist(&whole, "1".into()).is_ok());
+        for cut in 0..whole.len() {
+            assert!(playlist(&whole[..cut], "1".into()).is_err(), "cut at {cut}");
+        }
+        // The list's play item and subpath counts at their largest, over a
+        // list that holds one item.
+        let one = mpls(&[item("00001", 0, &[])], &[]);
+        for (at, count) in [(46, 2_u16), (46, 4096), (46, u16::MAX), (48, u16::MAX)] {
+            let mut lying = one.clone();
+            lying[at..at + 2].copy_from_slice(&count.to_be_bytes());
+            assert!(playlist(&lying, "1".into()).is_err(), "{at} = {count}");
+        }
+        // Every stream table count at its largest, over an empty table.
+        let full = mpls(&[item("00001", 0, &table([0xff; 7], &[]))], &[]);
+        assert!(playlist(&full, "1".into()).is_err());
+        // Section addresses and lengths past the end of the file.
+        for at in [8, 12, 16] {
+            let mut far = one.clone();
+            far[at..at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+            // A far mark or extension address fails or leaves the playlist
+            // without what it points to; it never panics.
+            let _ = playlist(&far, "1".into());
+        }
+        let mut long = one.clone();
+        long[40..44].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(playlist(&long, "1".into()).is_err());
+    }
+
+    #[test]
     fn an_index_that_is_cut_short_or_unknown_is_refused() {
         let whole = index_bytes(&[movie(0, 0), movie(1, 0), movie(2, 0)], 1);
         assert!(index(&whole).is_ok());

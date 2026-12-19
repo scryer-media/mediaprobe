@@ -756,6 +756,59 @@ fn dvd_navigation_rejects_cross_section_references_and_command_overflow() {
 }
 
 #[test]
+fn dvd_navigation_cut_short_or_lying_about_its_counts_is_refused_without_a_panic() {
+    let (vmg, vts) = dvd_navigation();
+    let reference = navigation::dvd_titles(&vmg).unwrap().remove(0);
+    assert!(navigation::dvd_title(&vts, &reference).is_ok());
+    for cut in 0..vmg.len() {
+        // The title table ends at 2068; what follows it is padding.
+        let read = navigation::dvd_titles(&vmg[..cut]);
+        assert!(cut >= 2068 || read.is_err(), "VMG cut at {cut}");
+    }
+    for cut in 0..vts.len() {
+        // The PGC table ends at 4424; what follows it is padding.
+        let read = navigation::dvd_title(&vts[..cut], &reference);
+        assert!(cut >= 4424 || read.is_err(), "VTS cut at {cut}");
+    }
+    // Each count at its largest, over tables that hold one entry.
+    for at in [2048, 2048 + 4] {
+        let mut lying = vmg.clone();
+        be16(&mut lying, at, u16::MAX);
+        let _ = navigation::dvd_titles(&lying);
+        let mut lying = vmg.clone();
+        be32(&mut lying, at, u32::MAX);
+        assert!(navigation::dvd_titles(&lying).is_err(), "VMG {at}");
+    }
+    for (at, wide) in [(2048, true), (2052, false), (4096, true), (4100, false)] {
+        let mut lying = vts.clone();
+        if wide {
+            be16(&mut lying, at, u16::MAX);
+        } else {
+            be32(&mut lying, at, u32::MAX);
+        }
+        assert!(
+            navigation::dvd_title(&lying, &reference).is_err(),
+            "VTS {at}"
+        );
+    }
+    // A program and cell count of 255 over a chain that lists three.
+    for at in [2, 3] {
+        let mut lying = vts.clone();
+        lying[4112 + at] = 0xff;
+        assert!(
+            navigation::dvd_title(&lying, &reference).is_err(),
+            "PGC {at}"
+        );
+    }
+    // Table sectors past the end of the file.
+    for pointer in [0xc8, 0xcc] {
+        let mut far = vts.clone();
+        be32(&mut far, pointer, u32::MAX);
+        assert!(navigation::dvd_title(&far, &reference).is_err());
+    }
+}
+
+#[test]
 fn dvd_first_angle_and_unsupported_interleaving_are_distinct() {
     let (vmg, mut vts) = dvd_navigation();
     let reference = navigation::dvd_titles(&vmg).unwrap().remove(0);

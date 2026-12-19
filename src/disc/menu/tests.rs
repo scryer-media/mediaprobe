@@ -560,10 +560,10 @@ fn run_length_codes_decode_as_the_specification_lays_them_out() {
     coded.extend([0, 0]);
     let mut expected = vec![5, 0, 0, 0];
     expected.extend([9; 70]);
-    assert_eq!(run_length_decode(&coded, 74), Some(expected));
-    assert_eq!(run_length_decode(&coded, 75), None);
-    assert_eq!(run_length_decode(&coded, 73), None);
-    assert_eq!(run_length_decode(&[0], 1), None);
+    assert_eq!(run_length_decode(&coded, 74, 1), Some(expected));
+    assert_eq!(run_length_decode(&coded, 75, 1), None);
+    assert_eq!(run_length_decode(&coded, 73, 1), None);
+    assert_eq!(run_length_decode(&[0], 1, 1), None);
 }
 
 /// Moves to index title `title`.
@@ -786,4 +786,115 @@ fn graphics_a_stream_table_declares_in_a_missing_clip_are_unreadable() {
     let mut files = menu_disc();
     files[2].1 = playlist;
     assert_eq!(read(&files).status, DiscMenuStatus::Available);
+}
+
+#[test]
+fn line_ends_past_an_image_s_lines_are_refused_before_they_cost_work() {
+    // Two lines of four pixels, each ended.
+    let coded = solid(4, 2, 1);
+    assert_eq!(run_length_decode(&coded, 8, 2), Some(vec![1; 8]));
+    assert_eq!(run_length_decode(&coded, 8, 1), None);
+    // One pixel and a flood of codes that place none: refused at the first
+    // line end past the image's one line, whatever the coded length.
+    let mut flood = vec![1];
+    flood.extend([0, 0].repeat(1 << 20));
+    assert_eq!(run_length_decode(&flood, 1, 1), None);
+    // A long code whose run is zero is a line end too.
+    assert_eq!(run_length_decode(&[1, 0, 0x40, 0, 0, 0], 1, 1), None);
+    assert_eq!(run_length_decode(&[1, 0, 0x40, 0], 1, 1), Some(vec![1]));
+}
+
+#[test]
+fn a_page_past_the_page_bound_is_never_named_by_a_wrapped_number() {
+    let page = |id: u8, to: Option<u32>| MenuPage {
+        id,
+        buttons: vec![MenuButton {
+            targets: to
+                .map(|number| MenuTarget {
+                    kind: MenuTargetKind::Page,
+                    number: Some(number),
+                    ..MenuTarget::default()
+                })
+                .into_iter()
+                .collect(),
+            ..MenuButton::default()
+        }],
+        ..MenuPage::default()
+    };
+    let group = |playlist: u32, pages: Vec<MenuPage>| Group {
+        playlist,
+        titles: vec![0],
+        commands: vec![Vec::new(); pages.len()],
+        pages,
+    };
+    // 255 pages, then a group whose first page (number 255) leads to its
+    // own page 2, which falls past the bound as number 257.
+    let first = group(1, (0..255).map(|id| page(id, None)).collect());
+    let second = group(2, vec![page(0, Some(2)), page(1, Some(0)), page(2, None)]);
+    let pages = number_pages(vec![first, second]);
+    assert_eq!(pages.len(), PAGE_LIMIT);
+    let last = &pages[PAGE_LIMIT - 1];
+    assert_eq!((last.id, last.playlist), (255, Some(2)));
+    let target = &last.buttons[0].targets[0];
+    assert_eq!((target.number, target.computed), (None, true));
+}
+
+#[test]
+fn graphics_segments_cut_at_every_length_never_panic() {
+    for whole in menu_segments() {
+        for cut in 0..whole.len() {
+            let mut set = DisplaySet::default();
+            let mut budget = MENU_BYTES;
+            // Each segment's length field states what is left of it.
+            let mut part = whole[..cut].to_vec();
+            if cut >= 3 {
+                part[1..3].copy_from_slice(&((cut - 3) as u16).to_be_bytes());
+            }
+            for segment in [whole[..cut].to_vec(), part] {
+                let pes = Pes {
+                    pts: Some(0),
+                    payload: segment,
+                };
+                let _ = set.segment(pes, &mut budget);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_composition_cut_at_every_length_is_refused_without_a_panic() {
+    let segments = menu_segments();
+    let whole = &segments[0];
+    let disc_objects = Vec::new();
+    let titles = Vec::new();
+    let menus = BTreeSet::new();
+    let steps = Cell::new(hdmv::MENU_STEP_LIMIT);
+    let disc = hdmv::Disc {
+        objects: &disc_objects,
+        titles: 0,
+        title_objects: &titles,
+        menus: &menus,
+        top_menu: true,
+        first_play: false,
+        steps: &steps,
+    };
+    let mut set = DisplaySet::default();
+    let mut budget = MENU_BYTES;
+    for segment in &segments {
+        let pes = Pes {
+            pts: Some(0),
+            payload: segment.clone(),
+        };
+        set.segment(pes, &mut budget).unwrap();
+    }
+    assert!(pages(&set, &MenuBackground::default(), &disc, &mut budget).is_ok());
+    // The composition's body starts after its segment header (3 bytes) and
+    // its fixed fields (12 bytes, the last three its length).
+    for cut in 15..whole.len() {
+        let mut composition = whole[..cut].to_vec();
+        composition[12..15].copy_from_slice(&((cut - 15) as u32).to_be_bytes()[1..]);
+        set.composition = Some(composition);
+        let read = pages(&set, &MenuBackground::default(), &disc, &mut budget);
+        assert!(read.is_err(), "cut at {cut}");
+    }
 }

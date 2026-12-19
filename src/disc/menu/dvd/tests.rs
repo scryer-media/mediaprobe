@@ -503,7 +503,9 @@ fn first_play_resume_and_moves_inside_the_chain_resolve_as_far_as_they_can() {
             )
             .unwrap(),
         ],
-    }];
+        entries: [None; 128],
+    }
+    .indexed()];
     let titles = navigation::dvd_titles(&files[0].1).unwrap();
     let pages = HashMap::new();
     let resolver = Resolver {
@@ -676,7 +678,9 @@ fn a_menu_is_the_chain_whose_whole_entry_id_names_it() {
             chain(&pgc, 0x93, false).unwrap(),
             chain(&pgc, 0x87, false).unwrap(),
         ],
-    }];
+        entries: [None; 128],
+    }
+    .indexed()];
     let titles = navigation::dvd_titles(&files[0].1).unwrap();
     let pages = HashMap::new();
     let resolver = Resolver {
@@ -814,7 +818,9 @@ fn a_link_to_a_chain_of_commands_leads_where_its_pre_commands_lead() {
             .iter()
             .map(|pgc| chain(&pgc_bytes(pgc), 0, false).unwrap())
             .collect(),
-        };
+            entries: [None; 128],
+        }
+        .indexed();
         vec![domain]
     };
     let titles = [reference(1), reference(2)];
@@ -886,4 +892,84 @@ fn a_link_to_a_chain_of_commands_leads_where_its_pre_commands_lead() {
             ..to(MenuTargetKind::Menu, Some(4))
         })
     );
+}
+
+/// An information file whose menu table lists `count` chains, every one of
+/// them the same program chain with the most pre-commands a chain may hold.
+fn one_chain_listed(count: u16) -> Vec<u8> {
+    let pre = COMMAND_LIMIT - 1;
+    let mut pgc = vec![0; CHAIN_HEADER];
+    be16(&mut pgc, 0xe4, CHAIN_HEADER as u16);
+    pgc.extend((pre as u16).to_be_bytes());
+    pgc.extend([0; 6]);
+    pgc.extend([0x20, 0x04, 0, 0, 0, 0, 0, 1].repeat(pre));
+    let entries = 8 + usize::from(count) * 8;
+    let mut unit = vec![0; entries];
+    be16(&mut unit, 0, count);
+    for at in 0..usize::from(count) {
+        unit[8 + at * 8] = 0x83;
+        be32(&mut unit, 8 + at * 8 + 4, entries as u32);
+    }
+    unit.extend(pgc);
+    let unit_length = unit.len();
+    be32(&mut unit, 4, unit_length as u32 - 1);
+    let mut table = vec![0; 16];
+    be16(&mut table, 0, 1);
+    table[8..10].copy_from_slice(b"en");
+    be32(&mut table, 12, 16);
+    table.extend(unit);
+    let table_length = table.len();
+    be32(&mut table, 4, table_length as u32 - 1);
+    let mut data = vec![0; SECTOR];
+    data[..12].copy_from_slice(b"DVDVIDEO-VTS");
+    be32(&mut data, 0xd0, 1);
+    data.extend(table);
+    data
+}
+
+#[test]
+fn chains_listed_many_times_are_charged_to_the_menu_s_bytes() {
+    let mut budget = MENU_BYTES;
+    let few = domain(
+        &one_chain_listed(4),
+        1,
+        0xd0,
+        String::new(),
+        None,
+        &mut budget,
+    )
+    .unwrap();
+    assert_eq!(few.chains.len(), 4);
+    assert!(
+        few.chains
+            .iter()
+            .all(|chain| chain.pre.len() == COMMAND_LIMIT - 1)
+    );
+    // Menu 3 is the first chain that is its entry.
+    assert_eq!(few.entries[3], Some(0));
+    assert!(budget < MENU_BYTES);
+    // Every entry of a full table naming that one chain: more than a menu
+    // may hold, and refused rather than copied.
+    let mut budget = MENU_BYTES;
+    let many = domain(
+        &one_chain_listed(u16::MAX),
+        1,
+        0xd0,
+        String::new(),
+        None,
+        &mut budget,
+    );
+    assert!(many.is_err());
+}
+
+#[test]
+fn menu_tables_cut_at_every_length_are_refused_without_a_panic() {
+    let whole = one_chain_listed(2);
+    let mut budget = MENU_BYTES;
+    assert!(domain(&whole, 1, 0xd0, String::new(), None, &mut budget).is_ok());
+    for cut in 0..whole.len() {
+        let mut budget = MENU_BYTES;
+        let read = domain(&whole[..cut], 1, 0xd0, String::new(), None, &mut budget);
+        assert!(read.is_err(), "cut at {cut}");
+    }
 }
