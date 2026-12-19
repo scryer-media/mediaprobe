@@ -738,3 +738,32 @@ fn a_play_item_whose_stream_table_has_no_menu_graphics_is_not_read() {
     files[2].1 = playlist;
     assert_eq!(read(&files).status, DiscMenuStatus::None);
 }
+
+#[test]
+fn graphics_a_stream_table_declares_in_a_missing_clip_are_unreadable() {
+    // Navigation files alone: the play item's table declares interactive
+    // graphics, but the clip is not in the folder.
+    let mut playlist = mpls(&[("00002", 45_000, 900_000)]);
+    let item = 50;
+    playlist[item..item + 2].copy_from_slice(&(32_u16 + 16 + 16).to_be_bytes());
+    let mut table = 30_u16.to_be_bytes().to_vec();
+    table.extend([0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // One interactive graphics stream on pid 0x1400, in English.
+    table.extend([9, 1]);
+    table.extend(0x1400_u16.to_be_bytes());
+    table.extend([0; 6]);
+    table.extend([5, 0x91]);
+    table.extend(b"eng");
+    table.push(0);
+    playlist.splice(item + 2 + 32..item + 2 + 32, table);
+    let list = u32::from_be_bytes(playlist[40..44].try_into().unwrap());
+    playlist[40..44].copy_from_slice(&(list + 32).to_be_bytes());
+    let mut files = menu_disc();
+    files[2].1 = playlist.clone();
+    files.truncate(3);
+    assert_eq!(read(&files).status, DiscMenuStatus::Unreadable);
+    // With the clip there, the graphics are read.
+    let mut files = menu_disc();
+    files[2].1 = playlist;
+    assert_eq!(read(&files).status, DiscMenuStatus::Available);
+}

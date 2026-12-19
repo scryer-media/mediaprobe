@@ -269,20 +269,25 @@ impl Walk<'_> {
         playlist: &DiscTitle,
     ) -> Result<Option<Vec<MenuPage>>> {
         // A play item whose stream table offers no interactive graphics is
-        // not read: a title's feature clips are passed over unread.
+        // not read: a title's feature clips are passed over unread. Each
+        // clip says whether its play item's table declares graphics.
         let clips = playlist
             .segments
             .iter()
             .enumerate()
-            .filter(|(at, _)| {
-                playlist
-                    .stream_tables
-                    .get(*at)
-                    .is_none_or(|table| !table.menus.is_empty())
+            .filter_map(|(at, segment)| match playlist.stream_tables.get(at) {
+                None => Some((&segment.path, false)),
+                Some(table) if !table.menus.is_empty() => Some((&segment.path, true)),
+                Some(_) => None,
             })
-            .map(|(_, segment)| &segment.path)
-            .chain(playlist.subpaths.iter().flat_map(|path| &path.clips));
-        for clip in clips {
+            .chain(
+                playlist
+                    .subpaths
+                    .iter()
+                    .flat_map(|path| &path.clips)
+                    .map(|clip| (clip, false)),
+            );
+        for (clip, declared) in clips {
             if !self.clips_read.insert(clip.clone()) {
                 continue;
             }
@@ -290,6 +295,9 @@ impl Walk<'_> {
                 return Err(Unreadable);
             }
             let Some(file) = self.image.files.get(clip) else {
+                // Graphics the table declares are there to read, but not
+                // in this folder: the menu cannot be told from none.
+                self.failed |= declared;
                 continue;
             };
             if let Some(set) = display_set(source, file, &mut self.budget)? {
