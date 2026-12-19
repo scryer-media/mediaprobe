@@ -516,11 +516,16 @@ pub(super) fn button_targets(commands: &[Command], disc: &Disc<'_>) -> Vec<MenuT
                         // A mark the commands cannot name leaves where the
                         // playlist starts unknown.
                         let mark = (command.branch == PLAY_PLAYLIST_AT_MARK).then_some(source);
+                        // An item, likewise.
+                        let item = (command.branch == PLAY_PLAYLIST_AT_ITEM).then_some(source);
                         let target = MenuTarget {
                             mark: mark.flatten(),
+                            item: item.flatten(),
                             ..path.target(MenuTargetKind::Playlist, destination)
                         };
-                        let known = destination.is_some() && mark.is_none_or(|mark| mark.is_some());
+                        let known = destination.is_some()
+                            && mark.is_none_or(|mark| mark.is_some())
+                            && item.is_none_or(|item| item.is_some());
                         let target = MenuTarget {
                             computed: target.computed || !known,
                             ..target
@@ -1105,6 +1110,46 @@ pub(super) mod tests {
         assert_eq!(
             (target.number, target.mark, target.computed),
             (Some(3), None, true)
+        );
+    }
+
+    #[test]
+    fn an_episode_button_leads_to_the_item_its_title_plays_from() {
+        // A play-all title plays playlist 1 from the item register 7 holds;
+        // each episode button sets it first.
+        let item_in = |playlist: u32, register: u32| {
+            command(
+                2,
+                GROUP_BRANCH,
+                BRANCH_PLAY,
+                PLAY_PLAYLIST_AT_ITEM,
+                (true, false),
+                playlist,
+                register,
+            )
+        };
+        let objects = vec![decoded(&[item_in(1, 7), jump_title(0)])];
+        let disc = titled(disc(&objects), &[Some(0)]);
+        let targets: Vec<Option<u32>> = (0..6)
+            .map(|item| {
+                let target = &button_targets(&decoded(&[set(7, item), jump_title(1)]), &disc)[0];
+                assert_eq!(
+                    (target.number, target.mark, target.computed),
+                    (Some(1), None, false)
+                );
+                target.item
+            })
+            .collect();
+        assert_eq!(
+            targets,
+            (0..6).map(Some).collect::<Vec<_>>(),
+            "six buttons, six items"
+        );
+        // An item nothing set is not known.
+        let target = &button_targets(&decoded(&[jump_title(1)]), &disc)[0];
+        assert_eq!(
+            (target.number, target.item, target.computed),
+            (Some(1), None, true)
         );
     }
 

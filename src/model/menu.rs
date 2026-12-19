@@ -273,4 +273,10 @@ pub struct MenuTarget {
     /// the mark is not known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mark: Option<u32>,
+    /// Blu-ray: the play item a `playlist` target starts at, from 0, when
+    /// the commands play the playlist from one of its items; `None` when it
+    /// starts at the beginning or at a mark. A target whose item the
+    /// commands do not set is [`computed`](Self::computed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item: Option<u32>,
 }
