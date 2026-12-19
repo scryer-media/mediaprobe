@@ -715,6 +715,14 @@ fn scrambled_clips_are_unreadable_and_clips_without_graphics_are_no_menu() {
         }
     }
     assert_eq!(read(&files).status, DiscMenuStatus::Unreadable);
+    // A decrypted copy that keeps the indicator on every aligned unit still
+    // parses, so it is read.
+    let mut files = menu_disc();
+    assert!(files[3].1.len() > 192);
+    for unit in files[3].1.chunks_mut(32 * 192) {
+        unit[0] |= 0xc0;
+    }
+    assert_eq!(read(&files).status, DiscMenuStatus::Available);
     // A clip that is a transport stream with no interactive graphics.
     let mut files = menu_disc();
     files[3].1 = clip(0x1011, &menu_segments());

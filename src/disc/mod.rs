@@ -724,16 +724,33 @@ fn dvd_vob_extents(image: &Image, set: u8) -> Result<Vec<Extent>, ImageError> {
     }
     Ok(extents)
 }
+/// Bytes of a Blu-ray aligned unit: 32 source packets.
+const ALIGNED_UNIT: usize = 32 * 192;
+
 fn encrypted(source: &mut dyn MediaSource, bluray: bool) -> Result<bool, ProbeError> {
     let length = source.len().min(64 * 1024) as usize;
     let mut bytes = vec![0; length];
     source.read_exact(&mut bytes)?;
     if bluray {
-        // A scrambled transport packet, or an aligned unit whose extra
-        // header's copy permission indicator marks it encrypted: AACS
-        // leaves only the unit's first 16 bytes clear.
-        for packet in bytes.as_chunks::<192>().0 {
-            if packet[4] == 0x47 && (packet[7] & 0xc0 != 0 || packet[0] & 0xc0 != 0) {
+        // A scrambled transport packet, or an aligned unit of 32 source
+        // packets whose first extra header's copy permission indicator marks
+        // it encrypted and whose other packets do not parse: AACS leaves only
+        // the unit's first 16 bytes clear. A unit that parses is read
+        // whatever its indicator says, since a decrypted copy can keep it.
+        for unit in bytes.chunks(ALIGNED_UNIT) {
+            let packets = unit.as_chunks::<192>().0;
+            let synced = |packet: &[u8; 192]| packet[4] == 0x47;
+            if packets
+                .iter()
+                .any(|packet| synced(packet) && packet[7] & 0xc0 != 0)
+            {
+                return Ok(true);
+            }
+            if let [first, rest @ ..] = packets
+                && synced(first)
+                && first[0] & 0xc0 != 0
+                && rest.iter().any(|packet| !synced(packet))
+            {
                 return Ok(true);
             }
         }
