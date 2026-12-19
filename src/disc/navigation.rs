@@ -37,7 +37,7 @@ fn section(data: &[u8], at: usize) -> Result<&[u8]> {
         length,
     )
 }
-fn dvd_table(data: &[u8], pointer: usize) -> Result<&[u8]> {
+pub(super) fn dvd_table(data: &[u8], pointer: usize) -> Result<&[u8]> {
     let at = (u32be(data, pointer)? as usize)
         .checked_mul(2048)
         .filter(|at| *at >= 2048)
@@ -826,8 +826,7 @@ fn dvd_streams(data: &[u8], pgc: &[u8]) -> Result<Vec<crate::StreamDetail>> {
         .get(0x200..0x318)
         .ok_or(ImageError::Malformed("short DVD stream attributes"))?;
     let mut streams = Vec::new();
-    let pal = (attributes[0] >> 4) & 3 == 1;
-    let picture = (attributes[1] >> 2) & 3;
+    let (width, height) = dvd_picture([attributes[0], attributes[1]]);
     let mut video = StreamDetail {
         kind: StreamKind::Video,
         codec: match attributes[0] >> 6 {
@@ -835,18 +834,8 @@ fn dvd_streams(data: &[u8], pgc: &[u8]) -> Result<Vec<crate::StreamDetail>> {
             1 => Some("mpeg2video".into()),
             _ => None,
         },
-        width: Some(match picture {
-            0 => 720,
-            1 => 704,
-            _ => 352,
-        }),
-        height: Some(if pal {
-            if picture == 3 { 288 } else { 576 }
-        } else if picture == 3 {
-            240
-        } else {
-            480
-        }),
+        width: Some(width.into()),
+        height: Some(height.into()),
         ..Default::default()
     };
     video.metadata.id = Some("00e0".into());
@@ -969,7 +958,24 @@ fn dvd_streams(data: &[u8], pgc: &[u8]) -> Result<Vec<crate::StreamDetail>> {
     }
     Ok(streams)
 }
-fn dvd_language(bytes: &[u8]) -> Option<String> {
+/// The picture size the two bytes of video attributes give.
+pub(super) fn dvd_picture(attributes: [u8; 2]) -> (u16, u16) {
+    let pal = (attributes[0] >> 4) & 3 == 1;
+    let picture = (attributes[1] >> 2) & 3;
+    let width = match picture {
+        0 => 720,
+        1 => 704,
+        _ => 352,
+    };
+    let height = match (pal, picture == 3) {
+        (true, true) => 288,
+        (true, false) => 576,
+        (false, true) => 240,
+        (false, false) => 480,
+    };
+    (width, height)
+}
+pub(super) fn dvd_language(bytes: &[u8]) -> Option<String> {
     bytes
         .iter()
         .all(u8::is_ascii_alphabetic)

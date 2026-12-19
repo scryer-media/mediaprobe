@@ -174,13 +174,23 @@ const FOLDER_PATHS: [&str; 16] = [
 /// the file does not have), a little-endian `u16` length, and that many
 /// bytes of content, which `content` turns into the file's bytes.
 fn folder_files(data: &[u8], content: impl Fn(u8, &[u8]) -> Vec<u8>) -> Vec<shim::FolderFile> {
+    folder_files_in(&FOLDER_PATHS, data, content)
+}
+
+/// As [`folder_files`], with the paths a pick byte's low four bits choose
+/// from.
+fn folder_files_in(
+    paths: &[&str; 16],
+    data: &[u8],
+    content: impl Fn(u8, &[u8]) -> Vec<u8>,
+) -> Vec<shim::FolderFile> {
     let mut files = Vec::<shim::FolderFile>::new();
     let mut rest = data;
     while let [pick, low, high, tail @ ..] = rest {
         let length = usize::from(u16::from_le_bytes([*low, *high])).min(tail.len());
         let (record, tail) = tail.split_at(length);
         rest = tail;
-        let path = FOLDER_PATHS[usize::from(pick & 0x0f)];
+        let path = paths[usize::from(pick & 0x0f)];
         if files.iter().any(|(existing, _, _)| existing == path) {
             continue;
         }
@@ -269,6 +279,70 @@ pub fn disc_menu(data: &[u8]) {
         }
     }
     assert!(held <= 64 * 1024 * 1024, "menu held {held} bytes of images");
+}
+
+const DVD_MENU_PATHS: [&str; 16] = [
+    "VIDEO_TS/VIDEO_TS.IFO",
+    "VIDEO_TS/VIDEO_TS.VOB",
+    "VIDEO_TS/VTS_01_0.IFO",
+    "VIDEO_TS/VTS_01_0.VOB",
+    "VIDEO_TS/VTS_02_0.IFO",
+    "video_ts/vts_02_0.vob",
+    "VIDEO_TS/VTS_03_0.IFO",
+    "VIDEO_TS/VTS_03_0.VOB",
+    "VIDEO_TS/VTS_01_1.VOB",
+    "VIDEO_TS/VTS_02_1.VOB",
+    "VIDEO_TS/VTS_04_0.IFO",
+    "VIDEO_TS/VTS_04_0.VOB",
+    "BDMV/index.bdmv",
+    "VIDEO_TS/VTS_05_0.IFO",
+    "VIDEO_TS/VTS_05_0.VOB",
+    "VIDEO_TS/VIDEO_TS.BUP",
+];
+
+/// Packs of one sector each: every record of `content` is a stream id and
+/// up to one sector's packet, after an MPEG-2 pack header.
+pub fn dvd_packs(content: &[u8]) -> Vec<u8> {
+    let mut vob = Vec::new();
+    for record in content.chunks(2028) {
+        let [id, packet @ ..] = record else { continue };
+        let mut sector = vec![0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 1, 0x89, 0xc3, 0xf8];
+        sector.extend([0, 0, 1, *id]);
+        sector.extend((packet.len() as u16).to_be_bytes());
+        sector.extend(packet);
+        sector.resize(2048, 0xff);
+        vob.extend(sector);
+    }
+    vob
+}
+
+/// DVD menus, through the folder API. A menu VOB whose pick byte has its
+/// top bits `01` is carried in packs built by [`dvd_packs`].
+pub fn dvd_menu(data: &[u8]) {
+    let files = folder_files_in(&DVD_MENU_PATHS, data, |pick, content| {
+        if pick >> 6 == 1 && DVD_MENU_PATHS[usize::from(pick & 0x0f)].ends_with("_0.VOB") {
+            dvd_packs(content)
+        } else {
+            content.to_vec()
+        }
+    });
+    let (menu, taken) = shim::read_menu(&files);
+    // The menu bounds: 512 MiB read, 256 pages, 36 buttons a page, and
+    // 64 MiB of subpictures held.
+    assert!(taken <= 512 * 1024 * 1024, "menu read {taken} bytes");
+    assert!(menu.pages.len() <= 256, "{} pages", menu.pages.len());
+    let mut held = 0usize;
+    for page in menu.pages.iter().filter(|page| page.program_chain.is_some()) {
+        assert!(page.buttons.len() <= 36, "{} buttons", page.buttons.len());
+        assert!(page.buttons.iter().all(|button| button.targets.len() <= 1));
+        if let Some(subpicture) = &page.subpicture {
+            assert_eq!(subpicture.palette.len(), 48);
+            let size = usize::from(u16::from_be_bytes([subpicture.data[0], subpicture.data[1]]));
+            assert_eq!(subpicture.data.len(), size);
+            held += size;
+        }
+    }
+    assert!(held <= 64 * 1024 * 1024, "menu held {held} bytes of subpictures");
 }
 
 /// Disc folders, as [`folder_files`] builds them.

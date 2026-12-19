@@ -1,5 +1,6 @@
 //! A Blu-ray disc's HDMV menu: the interactive graphics stream of the clips
-//! its top menu and first play present, and what each button leads to.
+//! its top menu and first play present, and what each button leads to. A
+//! DVD's menus are read by [`dvd`].
 //!
 //! Nothing is run. The graphics are decoded from the first complete display
 //! set in those clips, and each button's commands are followed through the
@@ -89,6 +90,11 @@ fn read_menu(folder: &mut dyn DiscFolder) -> Result<DiscMenu> {
     let (image, source) = folder::open(folder)?;
     let mut source = BoundedSource::new(source, READ_BUDGET).with_io_limit(IO_LIMIT);
     let source: &mut dyn MediaSource = &mut source;
+    if !image.files.contains_key("BDMV/INDEX.BDMV")
+        && image.files.contains_key("VIDEO_TS/VIDEO_TS.IFO")
+    {
+        return dvd::read(&image, source);
+    }
     let Some(index) = image.files.get("BDMV/INDEX.BDMV") else {
         return Ok(status(DiscMenuStatus::None));
     };
@@ -498,6 +504,8 @@ fn pages(
             height,
             background: background.clone(),
             buttons,
+            program_chain: None,
+            subpicture: None,
         });
     }
     Ok(pages)
@@ -519,7 +527,9 @@ fn button(
     let normal = reader.u16()?;
     reader.skip(2 + 1 + 1)?;
     let selected = reader.u16()?;
-    reader.skip(2 + 1 + 1 + 2 + 2)?;
+    reader.skip(2 + 1 + 1)?;
+    let activated = reader.u16()?;
+    reader.skip(2)?;
     let commands = usize::from(reader.u16()?);
     let commands: Vec<Command> = reader
         .take(commands * 12)?
@@ -543,6 +553,8 @@ fn button(
         },
         image: object_image(set, normal, palette, budget)?,
         selected_image: object_image(set, selected, palette, budget)?,
+        activated_image: object_image(set, activated, palette, budget)?,
+        highlight: None,
         targets: hdmv::button_targets(&commands, disc),
     })
 }
@@ -636,6 +648,8 @@ fn run_length_decode(mut coded: &[u8], count: usize) -> Option<Vec<u8>> {
     }
     (pixels.len() == count).then_some(pixels)
 }
+
+mod dvd;
 
 #[cfg(test)]
 mod tests;

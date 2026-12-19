@@ -141,6 +141,7 @@ struct Button {
     at: (u16, u16),
     normal: u16,
     selected: u16,
+    activated: u16,
     commands: Vec<[u8; 12]>,
 }
 
@@ -150,6 +151,7 @@ fn button(id: u16, normal: u16, selected: u16, commands: Vec<[u8; 12]>) -> Butto
         at: (100 * id, 200),
         normal,
         selected,
+        activated: NO_OBJECT,
         commands,
     }
 }
@@ -165,7 +167,9 @@ fn button_bytes(button: &Button) -> Vec<u8> {
     bytes.extend([0, 0xff]);
     bytes.extend(button.selected.to_be_bytes());
     bytes.extend(button.selected.to_be_bytes());
-    bytes.extend([0, 0xff, 0xff, 0xff, 0xff, 0xff]);
+    bytes.extend([0, 0xff]);
+    bytes.extend(button.activated.to_be_bytes());
+    bytes.extend(button.activated.to_be_bytes());
     bytes.extend((button.commands.len() as u16).to_be_bytes());
     for command in &button.commands {
         bytes.extend(command);
@@ -281,12 +285,15 @@ fn menu_segments() -> Vec<Vec<u8>> {
             0,
             0,
             vec![vec![
-                button(
-                    1,
-                    1,
-                    2,
-                    vec![command(2, SET, 0, 0x01, (false, true), 3, 1), jump],
-                ),
+                Button {
+                    activated: 1,
+                    ..button(
+                        1,
+                        1,
+                        2,
+                        vec![command(2, SET, 0, 0x01, (false, true), 3, 1), jump],
+                    )
+                },
                 button(2, 0xffff, 0xffff, vec![jump]),
                 button(
                     3,
@@ -377,6 +384,8 @@ fn a_button_that_sets_a_register_and_jumps_resolves_to_its_playlist() {
     assert_eq!(image.palette[4..8], [235, 128, 128, 255]);
     let selected = first.selected_image.as_ref().unwrap();
     assert_eq!(selected.pixels, [2; 8]);
+    assert_eq!(first.activated_image.as_ref(), Some(image));
+    assert_eq!(page.buttons[1].activated_image, None);
     assert_eq!(
         page.buttons[2].targets,
         [MenuTarget {

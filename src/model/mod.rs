@@ -44,8 +44,8 @@ pub mod warning;
 
 pub use codec::Codec;
 pub use menu::{
-    DiscMenu, DiscMenuStatus, MenuBackground, MenuButton, MenuImage, MenuPage, MenuRect,
-    MenuTarget, MenuTargetKind,
+    DiscMenu, DiscMenuStatus, MenuBackground, MenuButton, MenuColours, MenuHighlight, MenuImage,
+    MenuPage, MenuProgramChain, MenuRect, MenuSubpicture, MenuTarget, MenuTargetKind,
 };
 pub use picture::{ChromaLocation, ChromaSubsampling, HdrFormat, ParseLabelError};
 

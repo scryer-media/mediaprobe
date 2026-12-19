@@ -492,9 +492,9 @@ pub fn probe_disc(
     disc::analyze(path.as_ref(), selection, options)
 }
 
-/// Reads the HDMV menu of a Blu-ray disc stored as a folder of files, read
-/// through `folder`: its pages, each button's place and images, and what
-/// each button's commands lead to.
+/// Reads the HDMV menu of a Blu-ray disc, or the menus of a DVD, stored as
+/// a folder of files, read through `folder`: its pages, each button's place
+/// and images, and what each button's commands lead to.
 ///
 /// The menu's graphics come from the clips that the playlists of the top
 /// menu and first play present, their subpaths' clips included; the first
@@ -502,6 +502,14 @@ pub fn probe_disc(
 /// run: a value a button sets in a register is carried into the movie
 /// objects it jumps to, and a target that depends on any other value is
 /// marked [`computed`](MenuTarget::computed).
+///
+/// A DVD's pages are its menu program chains whose first cell shows
+/// buttons, from the first language unit of the video manager and of each
+/// title set. A button carries its rectangle, its highlight colours and the
+/// target of its command, and the page the subpicture it is drawn from
+/// (8 MiB of each cell read, 36 buttons a page). A jump or link to a title,
+/// chapter or menu is resolved; one taken only after a comparison or a
+/// register setting is marked computed.
 ///
 /// A disc whose index runs a Java object reports [`DiscMenuStatus::Java`].
 /// Malformed or encrypted input, or input past the reader's bounds (512 MiB

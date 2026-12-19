@@ -254,3 +254,21 @@ fn disc_menu_target_reads_an_authored_menu_and_noise() {
     targets::disc_menu(&[0x47, 0xff, 0x00]);
     targets::disc_menu(&[0xff; 512]);
 }
+
+#[test]
+fn dvd_menu_target_takes_packs_and_noise() {
+    // A video manager with no titles, and a menu VOB of two packs.
+    let mut input = vec![0x00, 12, 0];
+    input.extend(b"DVDVIDEO-VMG");
+    let vob = [vec![0xbf, 0], vec![0xbd; 40]].concat();
+    input.extend([0x41, vob.len() as u8, 0]);
+    input.extend(&vob);
+    let packs = targets::dvd_packs(&vob);
+    assert_eq!(packs.len(), 2048);
+    assert_eq!(packs[..4], [0, 0, 1, 0xba]);
+    targets::dvd_menu(&input);
+    for at in 0..input.len() {
+        targets::dvd_menu(&input[..at]);
+    }
+    targets::dvd_menu(&[0xff; 512]);
+}

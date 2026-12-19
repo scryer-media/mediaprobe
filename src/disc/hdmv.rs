@@ -177,6 +177,7 @@ impl Path {
             audio: self.audio,
             subtitle: self.subtitle,
             computed: self.computed || number.is_none(),
+            ..MenuTarget::default()
         }
     }
 }
@@ -657,6 +658,7 @@ pub(super) mod tests {
                 audio: Some(2),
                 subtitle: Some(3),
                 computed: false,
+                ..MenuTarget::default()
             }]
         );
         let page = decoded(&[command(
