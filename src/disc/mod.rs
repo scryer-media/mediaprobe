@@ -755,13 +755,22 @@ fn encrypted(source: &mut dyn MediaSource, bluray: bool) -> Result<bool, ProbeEr
             }
         }
     } else {
-        for at in 0..bytes.len().saturating_sub(7) {
-            if bytes[at..at + 3] == [0, 0, 1]
-                && matches!(bytes[at + 3], 0xbd | 0xc0..=0xef)
-                && bytes[at + 6] & 0xb0 == 0xb0
-            {
+        // A media packet whose MPEG-2 header marks its payload scrambled.
+        // Packs, system headers and navigation packets are stepped over
+        // whole, so their data is never read as a packet.
+        let mut at = 0;
+        while let Some(found) = crate::scan::find_start_code_prefix(&bytes, at) {
+            if let Some(next) = crate::container::ps::skip_non_media(&bytes, found) {
+                at = next.max(found + 4);
+                continue;
+            }
+            let Some(header) = bytes.get(found + 4..found + 7) else {
+                break;
+            };
+            if header[2] & 0xc0 == 0x80 && header[2] & 0x30 != 0 {
                 return Ok(true);
             }
+            at = found + 6 + usize::from(u16::from_be_bytes([header[0], header[1]]));
         }
     }
     Ok(false)

@@ -605,6 +605,79 @@ fn dvd_cell_payload() -> Vec<u8> {
     bytes
 }
 
+/// A cell whose pack carries a system header and a navigation packet whose
+/// data looks like scrambled media packets, before its video.
+fn dvd_cell_with_navigation_packet() -> Vec<u8> {
+    let cell = dvd_cell_payload();
+    let mut bytes = cell[..14].to_vec();
+    // System header: its rate bound and stream entries.
+    bytes.extend([0, 0, 1, 0xbb, 0, 6, 0x80, 0, 1, 4, 0xe1, 0xff]);
+    let data = [
+        0, 0, 1, 0xe0, 0, 8, 0xb0, 0, 0, 1, 2, 3, 4, 5, // a scrambled-looking video packet
+        0, 0, 1, 0xbd, 0, 4, 0xb4, 0x80, 0, 0, // and private stream 1
+    ];
+    bytes.extend([0, 0, 1, 0xbf]);
+    bytes.extend((data.len() as u16).to_be_bytes());
+    bytes.extend(data);
+    bytes.extend(&cell[14..]);
+    bytes.truncate(2048);
+    bytes
+}
+
+#[test]
+fn dvd_navigation_packet_data_is_not_read_as_media_packets() {
+    let (vmg, vts) = dvd_navigation();
+    let cell = dvd_cell_with_navigation_packet();
+    let bytes = iso(&[
+        ("VIDEO_TS/VIDEO_TS.IFO", vmg.clone()),
+        ("VIDEO_TS/VTS_01_0.IFO", vts.clone()),
+        ("VIDEO_TS/VTS_01_1.VOB", cell.repeat(3)),
+    ]);
+    let analysis = inspect(
+        &mut Cursor::new(bytes),
+        Default::default(),
+        ProbeDepth::Full,
+    )
+    .unwrap();
+    assert_eq!(
+        analysis.report.status,
+        ProbeStatus::Complete,
+        "{:?}",
+        analysis.report
+    );
+    assert_eq!(
+        crate::test_facts::video_codec(&analysis),
+        Some("mpeg2video")
+    );
+    assert_eq!(
+        crate::test_facts::video_size(&analysis),
+        (Some(720), Some(480))
+    );
+
+    // A media packet that is scrambled still marks the title encrypted.
+    let mut scrambled = cell.clone();
+    let video = scrambled
+        .windows(4)
+        .rposition(|bytes| bytes == [0, 0, 1, 0xe0])
+        .unwrap();
+    scrambled[video + 6] |= 0x10;
+    let bytes = iso(&[
+        ("VIDEO_TS/VIDEO_TS.IFO", vmg),
+        ("VIDEO_TS/VTS_01_0.IFO", vts),
+        ("VIDEO_TS/VTS_01_1.VOB", scrambled.repeat(3)),
+    ]);
+    let analysis = inspect(
+        &mut Cursor::new(bytes),
+        Default::default(),
+        ProbeDepth::Full,
+    )
+    .unwrap();
+    assert_eq!(
+        analysis.disc.unwrap().titles[0].report.status,
+        ProbeStatus::Encrypted
+    );
+}
+
 #[test]
 fn intact_dvd_uses_title_program_range_chapters_and_ifo_roles() {
     let (vmg, vts) = dvd_navigation();
