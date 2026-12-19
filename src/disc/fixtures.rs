@@ -1838,3 +1838,64 @@ fn each_play_item_reports_the_bytes_it_plays_and_their_programs() {
         );
     }
 }
+
+#[test]
+fn a_play_all_lists_its_items_as_titles_unless_a_playlist_plays_one_alone() {
+    let clip = video_clip();
+    let packets = (clip.len() / 192) as u32;
+    let files = vec![
+        ("BDMV/index.bdmv", b"INDX0200".to_vec()),
+        // Episode 1 then episode 2; playlist 00002 plays episode 2 alone.
+        (
+            "BDMV/PLAYLIST/00001.MPLS",
+            mpls(&[("00001", 0, 65_536), ("00009", 0, 65_536)]),
+        ),
+        ("BDMV/PLAYLIST/00002.MPLS", mpls(&[("00009", 0, 65_536)])),
+        ("BDMV/CLIPINF/00001.CLPI", clip_information(packets)),
+        ("BDMV/CLIPINF/00009.CLPI", clip_information(packets)),
+        ("BDMV/STREAM/00001.M2TS", clip.clone()),
+        ("BDMV/STREAM/00009.M2TS", clip),
+    ];
+    let disc = inspect(
+        &mut Cursor::new(iso(&files)),
+        Default::default(),
+        ProbeDepth::Full,
+    )
+    .unwrap()
+    .disc
+    .unwrap();
+    let ids: Vec<&str> = disc.titles.iter().map(|title| title.id.as_str()).collect();
+    assert_eq!(ids, ["00001", "00002", "00001.1"]);
+    let part = &disc.titles[2];
+    assert_eq!(
+        part.part_of,
+        Some(crate::DiscTitlePart {
+            title_id: "00001".into(),
+            item: 0
+        })
+    );
+    assert_eq!(part.segments[0].path, "BDMV/STREAM/00001.M2TS");
+    assert_eq!(part.duration_seconds, Some(65_536.0 / 45_000.0));
+
+    // Chosen by its id, the part is read like any title.
+    let chosen = inspect(
+        &mut Cursor::new(iso(&files)),
+        DiscSelection {
+            title_id: Some("00001.1".into()),
+            ..Default::default()
+        },
+        ProbeDepth::Full,
+    )
+    .unwrap();
+    assert_eq!(
+        chosen.report.status,
+        ProbeStatus::Complete,
+        "{:?}",
+        chosen.report
+    );
+    assert_eq!(crate::test_facts::video_codec(&chosen), Some("h264"));
+    assert_eq!(chosen.duration_seconds, Some(65_536.0 / 45_000.0));
+    let disc = chosen.disc.unwrap();
+    assert_eq!(disc.selected_title_id.as_deref(), Some("00001.1"));
+    assert!(!disc.titles[2].streams.is_empty());
+}

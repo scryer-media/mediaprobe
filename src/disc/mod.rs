@@ -198,6 +198,7 @@ fn inspect_image(
         let mut clip_point_budget = 262_144_usize;
         let mut table_stream_budget = 262_144_usize;
         let mut extension_entry_budget = 65_536_usize;
+        let mut part_titles = 0_usize;
         if let Some(index) = image.files.get("BDMV/INDEX.BDMV") {
             let index = read_navigation(source, index, &mut navigation_budget)?;
             if index.get(..8) == Some(b"INDX0300") {
@@ -225,159 +226,177 @@ fn inspect_image(
             if id.len() != 5 || !id.bytes().all(|byte| byte.is_ascii_digit()) {
                 continue;
             }
-            let title = read_navigation(source, file, &mut navigation_budget)
-                .and_then(|bytes| navigation::playlist(&bytes, id.clone()));
-            match title {
-                Ok(mut title) => {
-                    segment_budget = segment_budget
-                        .checked_sub(title.segments.len())
-                        .ok_or(ImageError::Budget)?;
-                    table_stream_budget = table_stream_budget
-                        .checked_sub(
-                            title
-                                .stream_tables
-                                .iter()
-                                .map(|table| {
-                                    table.video.len()
-                                        + table.audio.len()
-                                        + table.subtitles.len()
-                                        + table.menus.len()
-                                })
-                                .sum(),
-                        )
-                        .ok_or(ImageError::Budget)?;
-                    extension_entry_budget = extension_entry_budget
-                        .checked_sub(title.extension_data.len())
-                        .ok_or(ImageError::Budget)?;
-                    let mut files = Vec::new();
-                    for (index, segment) in title.segments.iter().enumerate() {
-                        if let Some(file) = image.files.get(&segment.path) {
-                            let mut referenced = file.clone();
-                            let mut cache_key = segment.path.clone();
-                            let mut start_packet = 0;
-                            let info_path = segment
-                                .path
-                                .replace("BDMV/STREAM/", "BDMV/CLIPINF/")
-                                .replace(".M2TS", ".CLPI");
-                            if let Some(info_file) = image.files.get(&info_path) {
-                                if !clip_information.contains_key(&info_path) {
-                                    let info =
-                                        read_navigation(source, info_file, &mut navigation_budget)
-                                            .and_then(|bytes| clip_info::parse(&bytes))
-                                            .map_err(|error| error_report(&error));
-                                    if let Ok(info) = &info {
-                                        clip_inventory_budget = clip_inventory_budget
-                                            .checked_sub(info.stream_count())
-                                            .ok_or(ImageError::Budget)?;
-                                        clip_point_budget = clip_point_budget
-                                            .checked_sub(info.point_count())
-                                            .ok_or(ImageError::Budget)?;
-                                    }
-                                    clip_information.insert(info_path.clone(), info);
-                                }
-                                let declared = match &clip_information[&info_path] {
-                                    Ok(info)
-                                        if u64::from(info.source_packets) * 192 <= file.length =>
-                                    {
-                                        (|| {
-                                            let range = info.packet_range(segment)?;
-                                            // The range stays within the clip,
-                                            // which fits the file (checked above).
-                                            if let Some(item) = title.play_items.get_mut(index)
-                                                && let Some((program, crosses)) =
-                                                    info.programs_in(&range)
-                                            {
-                                                item.byte_offset =
-                                                    Some(u64::from(range.start) * 192);
-                                                item.byte_length =
-                                                    Some(u64::from(range.end - range.start) * 192);
-                                                item.program = Some(program);
-                                                item.crosses_programs = Some(crosses);
-                                            }
-                                            let streams = info.streams_in(&range)?;
-                                            let length = u64::from(range.end - range.start) * 192;
-                                            referenced = ImageFile {
-                                                length,
-                                                extents: image::range(
-                                                    &file.extents,
-                                                    u64::from(range.start) * 192,
-                                                    length,
-                                                )?,
-                                            };
-                                            cache_key = format!(
-                                                "{}#{}-{}",
-                                                segment.path, range.start, range.end
-                                            );
-                                            start_packet = range.start;
-                                            Ok(streams)
-                                        })()
-                                        .map_err(|error| error_report(&error))
-                                    }
-                                    Ok(_) => Err(error_report(&ImageError::Malformed(
-                                        "CLPI source packet count exceeds referenced media extent",
-                                    ))),
-                                    Err(report) => Err(report.clone()),
-                                };
-                                match declared {
-                                    Ok(streams) if title.streams.is_empty() => {
-                                        title.streams = streams
-                                    }
-                                    Ok(streams) if title.streams != streams => {
-                                        title.report.status = ProbeStatus::Unsupported;
-                                        warning(
-                                            &mut title.report,
-                                            warning::CLIP_DECLARATION_CHANGE,
-                                            "CLPI declarations differ across referenced playback segments",
-                                        );
-                                    }
-                                    Ok(_) => {}
-                                    Err(report) => {
-                                        if title.report.status != ProbeStatus::Malformed {
-                                            title.report.status = report.status;
+            let parsed = read_navigation(source, file, &mut navigation_budget).and_then(|bytes| {
+                navigation::playlist_with_parts(&bytes, id.clone(), MAX_PART_TITLES - part_titles)
+            });
+            let titles: Vec<std::result::Result<DiscTitle, ImageError>> = match parsed {
+                Ok((title, parts)) => {
+                    part_titles += parts.len();
+                    std::iter::once(title).chain(parts).map(Ok).collect()
+                }
+                Err(error) => vec![Err(error)],
+            };
+            for title in titles {
+                match title {
+                    Ok(mut title) => {
+                        segment_budget = segment_budget
+                            .checked_sub(title.segments.len())
+                            .ok_or(ImageError::Budget)?;
+                        table_stream_budget = table_stream_budget
+                            .checked_sub(
+                                title
+                                    .stream_tables
+                                    .iter()
+                                    .map(|table| {
+                                        table.video.len()
+                                            + table.audio.len()
+                                            + table.subtitles.len()
+                                            + table.menus.len()
+                                    })
+                                    .sum(),
+                            )
+                            .ok_or(ImageError::Budget)?;
+                        extension_entry_budget = extension_entry_budget
+                            .checked_sub(title.extension_data.len())
+                            .ok_or(ImageError::Budget)?;
+                        let mut files = Vec::new();
+                        for (index, segment) in title.segments.iter().enumerate() {
+                            if let Some(file) = image.files.get(&segment.path) {
+                                let mut referenced = file.clone();
+                                let mut cache_key = segment.path.clone();
+                                let mut start_packet = 0;
+                                let info_path = segment
+                                    .path
+                                    .replace("BDMV/STREAM/", "BDMV/CLIPINF/")
+                                    .replace(".M2TS", ".CLPI");
+                                if let Some(info_file) = image.files.get(&info_path) {
+                                    if !clip_information.contains_key(&info_path) {
+                                        let info = read_navigation(
+                                            source,
+                                            info_file,
+                                            &mut navigation_budget,
+                                        )
+                                        .and_then(|bytes| clip_info::parse(&bytes))
+                                        .map_err(|error| error_report(&error));
+                                        if let Ok(info) = &info {
+                                            clip_inventory_budget = clip_inventory_budget
+                                                .checked_sub(info.stream_count())
+                                                .ok_or(ImageError::Budget)?;
+                                            clip_point_budget = clip_point_budget
+                                                .checked_sub(info.point_count())
+                                                .ok_or(ImageError::Budget)?;
                                         }
-                                        title.report.budget_exhausted |= report.budget_exhausted;
-                                        title.report.warnings.extend(report.warnings);
+                                        clip_information.insert(info_path.clone(), info);
                                     }
+                                    let declared = match &clip_information[&info_path] {
+                                        Ok(info)
+                                            if u64::from(info.source_packets) * 192
+                                                <= file.length =>
+                                        {
+                                            (|| {
+                                                let range = info.packet_range(segment)?;
+                                                // The range stays within the clip,
+                                                // which fits the file (checked above).
+                                                if let Some(item) = title.play_items.get_mut(index)
+                                                    && let Some((program, crosses)) =
+                                                        info.programs_in(&range)
+                                                {
+                                                    item.byte_offset =
+                                                        Some(u64::from(range.start) * 192);
+                                                    item.byte_length = Some(
+                                                        u64::from(range.end - range.start) * 192,
+                                                    );
+                                                    item.program = Some(program);
+                                                    item.crosses_programs = Some(crosses);
+                                                }
+                                                let streams = info.streams_in(&range)?;
+                                                let length =
+                                                    u64::from(range.end - range.start) * 192;
+                                                referenced = ImageFile {
+                                                    length,
+                                                    extents: image::range(
+                                                        &file.extents,
+                                                        u64::from(range.start) * 192,
+                                                        length,
+                                                    )?,
+                                                };
+                                                cache_key = format!(
+                                                    "{}#{}-{}",
+                                                    segment.path, range.start, range.end
+                                                );
+                                                start_packet = range.start;
+                                                Ok(streams)
+                                            })()
+                                            .map_err(|error| error_report(&error))
+                                        }
+                                        Ok(_) => Err(error_report(&ImageError::Malformed(
+                                            "CLPI source packet count exceeds referenced media extent",
+                                        ))),
+                                        Err(report) => Err(report.clone()),
+                                    };
+                                    match declared {
+                                        Ok(streams) if title.streams.is_empty() => {
+                                            title.streams = streams
+                                        }
+                                        Ok(streams) if title.streams != streams => {
+                                            title.report.status = ProbeStatus::Unsupported;
+                                            warning(
+                                                &mut title.report,
+                                                warning::CLIP_DECLARATION_CHANGE,
+                                                "CLPI declarations differ across referenced playback segments",
+                                            );
+                                        }
+                                        Ok(_) => {}
+                                        Err(report) => {
+                                            if title.report.status != ProbeStatus::Malformed {
+                                                title.report.status = report.status;
+                                            }
+                                            title.report.budget_exhausted |=
+                                                report.budget_exhausted;
+                                            title.report.warnings.extend(report.warnings);
+                                        }
+                                    }
+                                } else {
+                                    if !matches!(
+                                        title.report.status,
+                                        ProbeStatus::Malformed | ProbeStatus::Unsupported
+                                    ) {
+                                        title.report.status = ProbeStatus::Incomplete;
+                                    }
+                                    warning(
+                                        &mut title.report,
+                                        warning::MISSING_CLIP_INFORMATION,
+                                        "CLPI is missing; the selected clock sequence and trim coverage could not be verified",
+                                    );
                                 }
+                                key_clips
+                                    .entry(cache_key.clone())
+                                    .or_insert_with(|| (segment.path.clone(), start_packet));
+                                files.push((cache_key, referenced));
                             } else {
-                                if !matches!(
-                                    title.report.status,
-                                    ProbeStatus::Malformed | ProbeStatus::Unsupported
-                                ) {
-                                    title.report.status = ProbeStatus::Incomplete;
-                                }
+                                title.report.status = ProbeStatus::Malformed;
                                 warning(
                                     &mut title.report,
-                                    warning::MISSING_CLIP_INFORMATION,
-                                    "CLPI is missing; the selected clock sequence and trim coverage could not be verified",
+                                    warning::MISSING_CLIP,
+                                    &format!("Referenced clip {} is missing", segment.path),
                                 );
                             }
-                            key_clips
-                                .entry(cache_key.clone())
-                                .or_insert_with(|| (segment.path.clone(), start_packet));
-                            files.push((cache_key, referenced));
-                        } else {
-                            title.report.status = ProbeStatus::Malformed;
-                            warning(
-                                &mut title.report,
-                                warning::MISSING_CLIP,
-                                &format!("Referenced clip {} is missing", segment.path),
-                            );
                         }
+                        stream_inventory_budget = stream_inventory_budget
+                            .checked_sub(title.streams.len())
+                            .ok_or(ImageError::Budget)?;
+                        title_files.insert(title.id.clone(), files);
+                        disc.titles.push(title);
                     }
-                    stream_inventory_budget = stream_inventory_budget
-                        .checked_sub(title.streams.len())
-                        .ok_or(ImageError::Budget)?;
-                    title_files.insert(id, files);
-                    disc.titles.push(title);
+                    Err(error) => disc.titles.push(DiscTitle {
+                        id: id.clone(),
+                        report: error_report(&error),
+                        ..Default::default()
+                    }),
                 }
-                Err(error) => disc.titles.push(DiscTitle {
-                    id,
-                    report: error_report(&error),
-                    ..Default::default()
-                }),
             }
         }
+        drop_parts_played_alone(&mut disc.titles, &mut title_files);
         // Each clip information file was read once above, and its streams
         // already counted against the clip inventory budget.
         disc.clips = clip_information
@@ -909,6 +928,52 @@ fn same_stream_formats(a: &AnalysisDetails, b: &AnalysisDetails) -> bool {
                 && a.metadata.color.matrix == b.metadata.color.matrix
                 && a.metadata.color.full_range == b.metadata.color.full_range
         })
+}
+/// The most titles made from play items, over a disc.
+const MAX_PART_TITLES: usize = 512;
+
+/// Leave out each title made from a play item that a playlist of its own
+/// plays alone: that playlist is the title.
+fn drop_parts_played_alone(
+    titles: &mut Vec<DiscTitle>,
+    files: &mut BTreeMap<String, Vec<(String, ImageFile)>>,
+) {
+    let alone: HashSet<(&str, u32, u32)> = titles
+        .iter()
+        .filter(|title| title.part_of.is_none())
+        .filter_map(
+            |title| match (title.segments.as_slice(), title.play_items.as_slice()) {
+                ([segment], [item]) => {
+                    Some((segment.path.as_str(), item.in_time_45k, item.out_time_45k))
+                }
+                _ => None,
+            },
+        )
+        .collect();
+    let played_alone: Vec<bool> = titles
+        .iter()
+        .map(|title| {
+            title.part_of.is_some()
+                && match (title.segments.as_slice(), title.play_items.as_slice()) {
+                    ([segment], [item]) => alone.contains(&(
+                        segment.path.as_str(),
+                        item.in_time_45k,
+                        item.out_time_45k,
+                    )),
+                    _ => false,
+                }
+        })
+        .collect();
+    drop(alone);
+    let mut index = 0;
+    titles.retain(|title| {
+        let keep = !played_alone[index];
+        index += 1;
+        if !keep {
+            files.remove(&title.id);
+        }
+        keep
+    });
 }
 fn numeric_id(id: &str) -> u32 {
     id.parse().unwrap_or(u32::MAX)

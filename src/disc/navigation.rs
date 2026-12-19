@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{
     Chapter, DiscExtensionEntry, DiscIndex, DiscIndexEntry, DiscMovieObject, DiscPlayItem,
-    DiscSegment, DiscStreamTable, DiscSubpath, DiscTableStream, DiscTitle, ProbeReport,
-    ProbeStatus, ProbeWarning, StreamKind,
+    DiscSegment, DiscStreamTable, DiscSubpath, DiscTableStream, DiscTitle, DiscTitlePart,
+    ProbeReport, ProbeStatus, ProbeWarning, StreamKind,
 };
 
 use super::hdmv::Command;
@@ -58,6 +58,19 @@ pub(super) fn warning(report: &mut ProbeReport, code: &str, message: &str) {
 }
 
 pub(super) fn playlist(data: &[u8], id: String) -> Result<DiscTitle> {
+    playlist_with_parts(data, id, 0).map(|(title, _)| title)
+}
+
+/// A playlist's title, and at most `max_parts` titles made from its play
+/// items, as [`DiscTitlePart`](crate::DiscTitlePart) describes: each item
+/// the playlist plays among two or more, that is a clip range it plays
+/// once, at one angle. Whether a playlist of its own plays that range alone
+/// is the caller's to judge, with every playlist read.
+pub(super) fn playlist_with_parts(
+    data: &[u8],
+    id: String,
+    max_parts: usize,
+) -> Result<(DiscTitle, Vec<DiscTitle>)> {
     if data.get(..4) != Some(b"MPLS")
         || !matches!(data.get(4..8), Some(b"0100" | b"0200" | b"0300"))
     {
@@ -92,6 +105,9 @@ pub(super) fn playlist(data: &[u8], id: String) -> Result<DiscTitle> {
     let mut starts = Vec::with_capacity(count.min(list.len().saturating_sub(at) / 34));
     let mut duration = 0.0;
     let mut tables: HashMap<DiscStreamTable, u32> = HashMap::new();
+    // Per item: whether it plays more than one angle, and whether it holds.
+    let mut angled = Vec::with_capacity(starts.capacity());
+    let mut stills = Vec::with_capacity(starts.capacity());
     for _ in 0..count {
         let length = usize::from(u16be(list, at)?);
         let item = list
@@ -109,6 +125,7 @@ pub(super) fn playlist(data: &[u8], id: String) -> Result<DiscTitle> {
         if output <= input {
             return Err(ImageError::Malformed("Blu-ray play item has invalid trim"));
         }
+        stills.push(item[29] != 0);
         if item[29] != 0 {
             title.report.status = ProbeStatus::Unsupported;
             warning(
@@ -128,6 +145,9 @@ pub(super) fn playlist(data: &[u8], id: String) -> Result<DiscTitle> {
             }
             title.angle_count = title.angle_count.max(u32::from(angles));
             table_at = 34 + usize::from(angles - 1) * 10;
+            angled.push(angles > 1);
+        } else {
+            angled.push(false);
         }
         let stream_table = match stream_table(item, table_at)? {
             Some(table) => Some(match tables.get(&table) {
@@ -162,6 +182,8 @@ pub(super) fn playlist(data: &[u8], id: String) -> Result<DiscTitle> {
     }
     title.duration_seconds = Some(duration);
     title.subpaths = subpaths(list, at, usize::from(u16be(list, 4)?))?;
+    // Each item's chapters, from the item's start.
+    let mut item_chapters: Vec<Vec<Chapter>> = vec![Vec::new(); title.segments.len()];
     let mark_at = u32be(data, 12)? as usize;
     if mark_at != 0 {
         let marks = section(data, mark_at)?;
@@ -184,6 +206,11 @@ pub(super) fn playlist(data: &[u8], id: String) -> Result<DiscTitle> {
                 return Err(ImageError::Malformed("Blu-ray mark outside play item"));
             }
             if mark[1] == 1 {
+                item_chapters[reference].push(Chapter {
+                    id: index.to_string(),
+                    start_seconds: time - segment.in_seconds,
+                    ..Default::default()
+                });
                 title.chapters.push(Chapter {
                     id: index.to_string(),
                     start_seconds: starts[reference] + time - segment.in_seconds,
@@ -209,7 +236,105 @@ pub(super) fn playlist(data: &[u8], id: String) -> Result<DiscTitle> {
         Ok(entries) => title.extension_data = entries,
         Err(_) => title.extension_data_unreadable = true,
     }
-    Ok(title)
+    let parts = parts(&title, &angled, &stills, item_chapters, max_parts);
+    Ok((title, parts))
+}
+
+/// The titles [`playlist_with_parts`] makes of `title`'s play items.
+fn parts(
+    title: &DiscTitle,
+    angled: &[bool],
+    stills: &[bool],
+    mut item_chapters: Vec<Vec<Chapter>>,
+    max_parts: usize,
+) -> Vec<DiscTitle> {
+    let items = title.play_items.len();
+    if items < 2 || max_parts == 0 {
+        return Vec::new();
+    }
+    let mut plays: HashMap<&str, usize> = HashMap::with_capacity(items);
+    for segment in &title.segments {
+        *plays.entry(segment.path.as_str()).or_default() += 1;
+    }
+    let mut parts = Vec::new();
+    for (index, (item, segment)) in title.play_items.iter().zip(&title.segments).enumerate() {
+        if parts.len() >= max_parts {
+            break;
+        }
+        if angled[index] || plays[segment.path.as_str()] != 1 {
+            continue;
+        }
+        let length = f64::from(item.out_time_45k - item.in_time_45k) / 45_000.0;
+        let mut chapters = std::mem::take(&mut item_chapters[index]);
+        for at in 0..chapters.len() {
+            chapters[at].end_seconds = Some(
+                chapters
+                    .get(at + 1)
+                    .map_or(length, |chapter| chapter.start_seconds),
+            );
+        }
+        // A subpath that plays one clip throughout plays beside every item;
+        // one that plays a clip per item, this item's.
+        let subpaths: Vec<DiscSubpath> = title
+            .subpaths
+            .iter()
+            .filter_map(|path| match path.clips.as_slice() {
+                [_] => Some(path.clone()),
+                clips if clips.len() == items => Some(DiscSubpath {
+                    kind: path.kind,
+                    clips: vec![clips[index].clone()],
+                }),
+                _ => None,
+            })
+            .collect();
+        let mut report = ProbeReport {
+            status: ProbeStatus::Incomplete,
+            ..Default::default()
+        };
+        if !subpaths.is_empty() {
+            warning(
+                &mut report,
+                warning::BLURAY_SUBPATHS,
+                "Supplementary Blu-ray subpaths are inventoried only through primary playback streams",
+            );
+        }
+        if stills[index] {
+            report.status = ProbeStatus::Unsupported;
+            warning(
+                &mut report,
+                warning::BLURAY_STILL,
+                "Playlist contains a still or interactive hold",
+            );
+        }
+        let stream_tables: Vec<DiscStreamTable> = item
+            .stream_table
+            .and_then(|table| title.stream_tables.get(table as usize))
+            .cloned()
+            .into_iter()
+            .collect();
+        parts.push(DiscTitle {
+            id: format!("{}.{}", title.id, index + 1),
+            duration_seconds: Some(length),
+            angle_count: 1,
+            segments: vec![segment.clone()],
+            play_items: vec![DiscPlayItem {
+                stream_table: item.stream_table.map(|_| 0),
+                ..item.clone()
+            }],
+            stream_tables,
+            subpaths,
+            extension_data: title.extension_data.clone(),
+            extension_data_unreadable: title.extension_data_unreadable,
+            chapters,
+            report,
+            part_of: Some(DiscTitlePart {
+                title_id: title.id.clone(),
+                item: index as u32,
+            }),
+            ..Default::default()
+        });
+    }
+    parts
 }
 
 /// The entries a playlist's ExtensionData block lists, by identifier.
@@ -1192,6 +1317,140 @@ mod tests {
                 entry(&[0], &[0x91, b'e', b'n', b'g']),
             ],
         )
+    }
+
+    /// `mpls` with a mark table: entry marks at (item, 45 kHz tick).
+    fn marked(mut bytes: Vec<u8>, marks: &[(u16, u32)]) -> Vec<u8> {
+        let at = bytes.len() as u32;
+        bytes[12..16].copy_from_slice(&at.to_be_bytes());
+        let mut table = (marks.len() as u16).to_be_bytes().to_vec();
+        for (item, time) in marks {
+            let mut mark = vec![0, 1];
+            mark.extend_from_slice(&item.to_be_bytes());
+            mark.extend_from_slice(&time.to_be_bytes());
+            mark.resize(14, 0);
+            table.extend(mark);
+        }
+        bytes.extend_from_slice(&(table.len() as u32).to_be_bytes());
+        bytes.extend(table);
+        bytes
+    }
+
+    #[test]
+    fn a_play_all_lists_a_title_for_each_item_it_plays_once() {
+        let mut angled = vec![2, 0];
+        angled.extend_from_slice(b"00009M2TS\0");
+        angled.extend(full_table(0x1100));
+        let bytes = marked(
+            mpls(
+                &[
+                    item("00013", 1, &full_table(0x1100)),
+                    item("00014", 1, &full_table(0x1105)),
+                    // Played twice, so neither play is a title.
+                    item("00099", 1, &[]),
+                    item("00099", 1, &[]),
+                    item("00015", 0x11, &angled),
+                    item("00016", 5, &full_table(0x1100)),
+                ],
+                &[
+                    subpath(3, &[sub_item(&["00021"])]),
+                    subpath(
+                        8,
+                        &["00031", "00032", "00033", "00034", "00035", "00036"]
+                            .map(|clip| sub_item(&[clip])),
+                    ),
+                    subpath(5, &[sub_item(&["00041", "00042"])]),
+                ],
+            ),
+            &[(0, 0), (0, 22_500), (1, 9_000), (5, 0)],
+        );
+        let (title, parts) = playlist_with_parts(&bytes, "00001".into(), 16).unwrap();
+        assert_eq!(
+            title.chapters.len(),
+            4,
+            "the playlist keeps its own chapters"
+        );
+        let ids: Vec<&str> = parts.iter().map(|part| part.id.as_str()).collect();
+        assert_eq!(ids, ["00001.1", "00001.2", "00001.6"]);
+        let provenance: Vec<(&str, u32)> = parts
+            .iter()
+            .map(|part| {
+                let part_of = part.part_of.as_ref().unwrap();
+                (part_of.title_id.as_str(), part_of.item)
+            })
+            .collect();
+        assert_eq!(provenance, [("00001", 0), ("00001", 1), ("00001", 5)]);
+        let second = &parts[1];
+        assert_eq!(second.segments, [title.segments[1].clone()]);
+        assert_eq!(second.duration_seconds, Some(1.0));
+        assert_eq!(second.angle_count, 1);
+        assert_eq!(second.stream_tables, [title.stream_tables[1].clone()]);
+        assert_eq!(second.play_items[0].stream_table, Some(0));
+        assert_eq!(second.play_items[0].connection_condition, 1);
+        assert_eq!(parts[2].play_items[0].connection_condition, 5);
+        // Each part's own chapters, from its start.
+        let chapters = |part: &DiscTitle| -> Vec<(String, f64, Option<f64>)> {
+            part.chapters
+                .iter()
+                .map(|chapter| {
+                    (
+                        chapter.id.clone(),
+                        chapter.start_seconds,
+                        chapter.end_seconds,
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            chapters(&parts[0]),
+            [("0".into(), 0.0, Some(0.5)), ("1".into(), 0.5, Some(1.0))]
+        );
+        assert_eq!(chapters(&parts[1]), [("2".into(), 0.2, Some(1.0))]);
+        // The popup menu's one clip plays beside every item; the
+        // per-item path, its own clip; the two-clip path, neither.
+        assert_eq!(
+            second.subpaths,
+            [
+                DiscSubpath {
+                    kind: 3,
+                    clips: vec!["BDMV/STREAM/00021.M2TS".into()]
+                },
+                DiscSubpath {
+                    kind: 8,
+                    clips: vec!["BDMV/STREAM/00032.M2TS".into()]
+                },
+            ]
+        );
+        assert!(
+            second
+                .report
+                .warnings
+                .iter()
+                .any(|warning| warning.code == warning::BLURAY_SUBPATHS)
+        );
+        // Bounded.
+        let (_, two) = playlist_with_parts(&bytes, "00001".into(), 2).unwrap();
+        assert_eq!(two.len(), 2);
+        assert!(
+            playlist_with_parts(&bytes, "00001".into(), 0)
+                .unwrap()
+                .1
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_one_item_playlist_or_a_chapter_split_lists_no_parts() {
+        let one = marked(
+            mpls(&[item("00013", 1, &[])], &[]),
+            &[(0, 0), (0, 9_000), (0, 18_000)],
+        );
+        assert!(
+            playlist_with_parts(&one, "00002".into(), 16)
+                .unwrap()
+                .1
+                .is_empty()
+        );
     }
 
     #[test]

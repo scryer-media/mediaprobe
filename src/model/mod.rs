@@ -1180,6 +1180,31 @@ pub struct DiscTitle {
     pub subpicture_palette: Vec<u32>,
     /// The report for inspecting this title.
     pub report: ProbeReport,
+    /// A title made from one play item of a Blu-ray playlist rather than
+    /// read from a playlist of its own; `None` for every title the disc
+    /// lists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part_of: Option<DiscTitlePart>,
+}
+
+/// Where a title made from one play item of a Blu-ray playlist comes from.
+///
+/// Such a title is listed when a playlist plays two or more items and the
+/// item is a single clip range the playlist plays once, at one angle, that
+/// no playlist of its own plays alone. Its id is the playlist's id, a dot
+/// and the item's number from 1, as in `00001.2`: no playlist's id holds a
+/// dot. It plays the item's clip range with the item's stream table and
+/// join, the chapters whose marks lie in the item, starting from zero, and
+/// those of the playlist's subpaths it can be said to play: one that plays
+/// the same single clip throughout, or the item's own clip of one that
+/// plays a clip per item.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscTitlePart {
+    /// The playlist's title id.
+    pub title_id: String,
+    /// The play item, from 0.
+    pub item: u32,
 }
 
 /// A saved mapping from a disc title to the episodes it holds.
