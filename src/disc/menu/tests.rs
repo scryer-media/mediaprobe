@@ -557,6 +557,151 @@ fn run_length_codes_decode_as_the_specification_lays_them_out() {
     assert_eq!(run_length_decode(&[0], 1), None);
 }
 
+/// Moves to index title `title`.
+fn jump_title(title: u32) -> [u8; 12] {
+    command(1, BRANCH, 1, 1, (true, false), title, 0)
+}
+
+/// Plays playlist `playlist`.
+fn play(playlist: u32) -> [u8; 12] {
+    command(1, BRANCH, 2, 0, (true, false), playlist, 0)
+}
+
+/// A playlist of clip `clip`.
+fn one_clip_playlist(clip: &str) -> Vec<u8> {
+    mpls(&[(clip, 45_000, 900_000)])
+}
+
+#[test]
+fn the_titles_a_page_leads_to_add_the_pages_their_playlists_carry() {
+    // The top menu (object 0) plays playlist 2, whose page's button jumps
+    // to title 2. Title 2 (object 2) plays playlist 3, whose clip has a
+    // page of its own that goes to its page 4, which it does not have, and
+    // back to the top menu. Title 1 (object 1) is never led to.
+    let top = vec![
+        composition(&[
+            (
+                0,
+                0,
+                vec![vec![
+                    button(1, 0xffff, 0xffff, vec![jump_title(2)]),
+                    button(
+                        2,
+                        0xffff,
+                        0xffff,
+                        vec![command(2, SET, 1, 0x03, (true, true), 0, 0x8000_0001)],
+                    ),
+                ]],
+            ),
+            (1, 0, Vec::new()),
+        ]),
+        end(),
+    ];
+    let extras = vec![
+        composition(&[(
+            0,
+            0,
+            vec![vec![
+                button(
+                    1,
+                    0xffff,
+                    0xffff,
+                    vec![command(2, SET, 1, 0x03, (true, true), 0, 0x8000_0004)],
+                ),
+                button(2, 0xffff, 0xffff, vec![jump_title(0)]),
+            ]],
+        )]),
+        end(),
+    ];
+    let mut files = disc(
+        index(
+            Entry::Nothing,
+            Entry::Object(0),
+            &[Entry::Object(1), Entry::Object(2)],
+        ),
+        movie_objects(&[vec![play(2)], vec![play(9)], vec![play(3)]]),
+        clip(0x1400, &top),
+    );
+    files.push(("BDMV/PLAYLIST/00003.mpls", one_clip_playlist("00003")));
+    files.push(("BDMV/STREAM/00003.m2ts", clip(0x1400, &extras)));
+    files.push(("BDMV/PLAYLIST/00009.mpls", one_clip_playlist("00009")));
+    files.push(("BDMV/STREAM/00009.m2ts", clip(0x1400, &menu_segments())));
+    let menu = read(&files);
+    assert_eq!(menu.status, DiscMenuStatus::Available);
+    let named: Vec<_> = menu
+        .pages
+        .iter()
+        .map(|page| {
+            (
+                page.id,
+                page.playlist,
+                page.graphics_page,
+                page.titles.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        named,
+        [
+            (0, Some(2), Some(0), vec![TOP_MENU]),
+            (1, Some(2), Some(1), vec![TOP_MENU]),
+            (2, Some(3), Some(0), vec![2]),
+        ]
+    );
+    assert_eq!(
+        menu.pages[0].buttons[0].targets,
+        [MenuTarget {
+            kind: MenuTargetKind::Title,
+            number: Some(2),
+            ..Default::default()
+        }]
+    );
+    assert_eq!(
+        menu.pages[0].buttons[1].targets,
+        [MenuTarget {
+            kind: MenuTargetKind::Page,
+            number: Some(1),
+            ..Default::default()
+        }]
+    );
+    // A page the playlist's graphics do not hold is named by none.
+    assert_eq!(
+        menu.pages[2].buttons[0].targets,
+        [MenuTarget {
+            kind: MenuTargetKind::Page,
+            number: None,
+            computed: true,
+            ..Default::default()
+        }]
+    );
+    assert_eq!(
+        menu.pages[2].buttons[1].targets,
+        [MenuTarget {
+            kind: MenuTargetKind::Title,
+            number: Some(0),
+            ..Default::default()
+        }]
+    );
+}
+
+#[test]
+fn an_auto_action_button_says_so() {
+    let mut pass = button(0, 0xffff, 0xffff, vec![jump_title(1)]);
+    pass.auto_action = true;
+    let segments = vec![
+        composition(&[
+            (0, 0, vec![vec![pass]]),
+            (1, 0, vec![vec![button(1, 0xffff, 0xffff, Vec::new())]]),
+        ]),
+        end(),
+    ];
+    let mut files = menu_disc();
+    files[3].1 = clip(0x1400, &segments);
+    let menu = read(&files);
+    assert!(menu.pages[0].buttons[0].auto_action);
+    assert!(!menu.pages[1].buttons[0].auto_action);
+}
+
 #[test]
 fn scrambled_clips_are_unreadable_and_clips_without_graphics_are_no_menu() {
     // An aligned unit whose extra header marks it encrypted, the rest of
@@ -576,25 +721,20 @@ fn scrambled_clips_are_unreadable_and_clips_without_graphics_are_no_menu() {
     assert_eq!(read(&files).status, DiscMenuStatus::None);
 }
 
-/// Moves to index title `title`.
-fn jump_title(title: u32) -> [u8; 12] {
-    command(1, BRANCH, 1, 1, (true, false), title, 0)
-}
-
 #[test]
-fn an_auto_action_button_says_so() {
-    let mut pass = button(0, 0xffff, 0xffff, vec![jump_title(1)]);
-    pass.auto_action = true;
-    let segments = vec![
-        composition(&[
-            (0, 0, vec![vec![pass]]),
-            (1, 0, vec![vec![button(1, 0xffff, 0xffff, Vec::new())]]),
-        ]),
-        end(),
-    ];
+fn a_play_item_whose_stream_table_has_no_menu_graphics_is_not_read() {
+    // The play item's stream table declares no interactive graphics, so its
+    // clip is passed over even though it carries a display set.
+    let mut playlist = mpls(&[("00002", 45_000, 900_000)]);
+    let item = 50;
+    assert_eq!(playlist[item..item + 2], 32_u16.to_be_bytes());
+    playlist[item..item + 2].copy_from_slice(&48_u16.to_be_bytes());
+    let mut table = 14_u16.to_be_bytes().to_vec();
+    table.resize(16, 0);
+    playlist.splice(item + 2 + 32..item + 2 + 32, table);
+    let list = u32::from_be_bytes(playlist[40..44].try_into().unwrap());
+    playlist[40..44].copy_from_slice(&(list + 16).to_be_bytes());
     let mut files = menu_disc();
-    files[3].1 = clip(0x1400, &segments);
-    let menu = read(&files);
-    assert!(menu.pages[0].buttons[0].auto_action);
-    assert!(!menu.pages[1].buttons[0].auto_action);
+    files[2].1 = playlist;
+    assert_eq!(read(&files).status, DiscMenuStatus::None);
 }

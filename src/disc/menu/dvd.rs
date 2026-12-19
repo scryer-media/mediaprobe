@@ -234,6 +234,7 @@ pub(super) fn read(image: &Image, source: &mut dyn MediaSource) -> Result<DiscMe
                     data,
                     palette: chain.palette.clone(),
                 }),
+                ..MenuPage::default()
             }
         })
         .collect();

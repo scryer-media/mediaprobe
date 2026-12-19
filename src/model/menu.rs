@@ -39,10 +39,11 @@ pub struct DiscMenu {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MenuPage {
-    /// The page's id, as the disc's commands name it. A DVD's commands name
-    /// program chains instead, so its pages are numbered from 0 in the order
-    /// they are read and [`program_chain`](Self::program_chain) says which
-    /// chain each is.
+    /// The page's number in the menu, from 0 in the order the pages are
+    /// read, unique on the disc; `page` targets name it. A Blu-ray page
+    /// is also named by [`playlist`](Self::playlist) and
+    /// [`graphics_page`](Self::graphics_page), a DVD page by
+    /// [`program_chain`](Self::program_chain).
     pub id: u8,
     /// The width of the video the page is drawn over, in pixels.
     pub width: u16,
@@ -55,6 +56,19 @@ pub struct MenuPage {
     /// DVD: the menu program chain the page is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub program_chain: Option<MenuProgramChain>,
+    /// Blu-ray: the playlist whose interactive graphics carry the page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playlist: Option<u32>,
+    /// Blu-ray: the page's id in that playlist's graphics, as the disc's
+    /// commands name it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graphics_page: Option<u8>,
+    /// Blu-ray: the index titles found to play that playlist, in the order
+    /// they were followed: `0` is the top menu, `0xffff` first play, and
+    /// others are titles the top menu, first play or another page's
+    /// buttons lead to.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub titles: Vec<u32>,
     /// DVD: the subpicture the page's buttons are drawn from; `None` on a
     /// Blu-ray, and on a DVD page whose subpicture is scrambled or was not
     /// found in the page's first cell.
@@ -197,7 +211,8 @@ pub enum MenuTargetKind {
     /// [`DiscTitle::id`](crate::DiscTitle::id) numbers it, and `0xffff`
     /// first play.
     Title,
-    /// Another page of the same menu, by its id.
+    /// Another page of the menu, by its [`id`](MenuPage::id); `number` is
+    /// `None` when the page the commands name was not read.
     Page,
     /// A movie object that could not be followed.
     Object,

@@ -4,7 +4,14 @@
 //!
 //! Nothing is run. The graphics are decoded from the first complete display
 //! set in those clips, and each button's commands are followed through the
-//! movie objects by [`hdmv::button_targets`].
+//! movie objects by [`hdmv::button_targets`]. The titles those buttons lead
+//! to are followed in turn, and each playlist they play whose clips carry
+//! interactive graphics adds its pages, until the bounds below are reached.
+//!
+//! The interactive composition, its pages, button overlap groups and
+//! buttons are laid out as libbluray's `ig_decode.c` reads them
+//! (`_decode_interactive_composition`, `_decode_page`, `_decode_bog`,
+//! `_decode_button`); no code is copied.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{Seek, SeekFrom};
@@ -18,7 +25,7 @@ use crate::container::ts::{self, Pes, PesAssembler};
 use crate::source::{BoundedSource, ExtentSource, MediaSource};
 use crate::{
     DiscMenu, DiscMenuStatus, DiscTitle, MenuBackground, MenuButton, MenuImage, MenuPage, MenuRect,
-    ProbeError,
+    MenuTargetKind, ProbeError,
 };
 
 /// Bytes one menu read may take from the folder.
@@ -27,8 +34,13 @@ const READ_BUDGET: u64 = 512 * 1024 * 1024;
 const IO_LIMIT: u64 = 65_536;
 /// Bytes of one clip read in search of its graphics.
 const CLIP_READ_LIMIT: u64 = 128 * 1024 * 1024;
-/// Playlists the top menu and first play may name that are read.
+/// Playlists read in search of pages, over every title followed.
 const PLAYLIST_LIMIT: usize = 16;
+/// Index titles followed from the top menu, first play and pages.
+const TITLE_LIMIT: usize = 32;
+/// The index title numbers of the top menu and first play.
+const TOP_MENU: u32 = 0;
+const FIRST_PLAY: u32 = 0xffff;
 /// Clips read in search of the graphics.
 const CLIP_LIMIT: usize = 16;
 /// Movie objects followed from the top menu and first play.
@@ -114,11 +126,9 @@ fn read_menu(folder: &mut dyn DiscFolder) -> Result<DiscMenu> {
     if entries().any(|entry| entry.java_object.is_some()) {
         return Ok(status(DiscMenuStatus::Java));
     }
-    let starts: Vec<usize> = [&index.top_menu, &index.first_play]
+    let starts: Vec<(u32, usize)> = [(TOP_MENU, &index.top_menu), (FIRST_PLAY, &index.first_play)]
         .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.movie_object)
-        .map(usize::from)
+        .filter_map(|(title, entry)| Some((title, usize::from(entry.as_ref()?.movie_object?))))
         .collect();
     if starts.is_empty() {
         return Ok(status(DiscMenuStatus::None));
@@ -135,50 +145,201 @@ fn read_menu(folder: &mut dyn DiscFolder) -> Result<DiscMenu> {
         top_menu: index.top_menu.is_some(),
         first_play: index.first_play.is_some(),
     };
-    let mut budget = MENU_BYTES;
-    let mut clips_read = HashSet::new();
-    for number in start_playlists(&objects, &starts) {
-        let id = format!("{number:05}");
-        let Some(file) = image.files.get(&format!("BDMV/PLAYLIST/{id}.MPLS")) else {
-            continue;
-        };
-        let playlist = navigation::playlist(
-            &super::read_navigation(source, file, &mut navigation_budget)?,
-            id,
-        )?;
-        let clips = playlist
-            .segments
-            .iter()
-            .map(|segment| &segment.path)
-            .chain(playlist.subpaths.iter().flat_map(|path| &path.clips));
-        for clip in clips {
-            if !clips_read.insert(clip.clone()) {
+    let mut walk = Walk {
+        image: &image,
+        disc: &disc,
+        budget: MENU_BYTES,
+        navigation_budget,
+        clips_read: HashSet::new(),
+        playlists: BTreeMap::new(),
+        groups: Vec::new(),
+        failed: false,
+    };
+    let mut queue: VecDeque<(u32, usize)> = starts.into_iter().collect();
+    let mut followed: HashSet<u32> = queue.iter().map(|(title, _)| *title).collect();
+    while let Some((title, object)) = queue.pop_front() {
+        let first = walk.groups.len();
+        if walk.title(source, title, object).is_err() {
+            walk.failed = true;
+        }
+        // The titles the new pages' buttons lead to are followed next.
+        for group in &walk.groups[first..] {
+            for target in group
+                .pages
+                .iter()
+                .flat_map(|page| &page.buttons)
+                .flat_map(|b| &b.targets)
+            {
+                let (MenuTargetKind::Title, Some(next)) = (target.kind, target.number) else {
+                    continue;
+                };
+                let entry = match next {
+                    TOP_MENU => index.top_menu.as_ref(),
+                    FIRST_PLAY => index.first_play.as_ref(),
+                    n => index.titles.get((n as usize).wrapping_sub(1)),
+                };
+                if let Some(object) = entry.and_then(|entry| entry.movie_object)
+                    && followed.len() < TITLE_LIMIT
+                    && followed.insert(next)
+                {
+                    queue.push_back((next, usize::from(object)));
+                }
+            }
+        }
+    }
+    let Walk { groups, failed, .. } = walk;
+    if groups.is_empty() {
+        return Ok(status(if failed {
+            DiscMenuStatus::Unreadable
+        } else {
+            DiscMenuStatus::None
+        }));
+    }
+    Ok(DiscMenu {
+        status: DiscMenuStatus::Available,
+        pages: number_pages(groups),
+    })
+}
+
+/// The pages one playlist's graphics hold, and the titles found to play it.
+struct Group {
+    playlist: u32,
+    titles: Vec<u32>,
+    pages: Vec<MenuPage>,
+}
+
+/// The walk over the titles a menu reaches, and what it has read so far.
+struct Walk<'a> {
+    image: &'a super::image::Image,
+    disc: &'a hdmv::Disc<'a>,
+    budget: usize,
+    navigation_budget: u64,
+    clips_read: HashSet<String>,
+    /// Each playlist read: the group its pages are, `None` when it has none.
+    playlists: BTreeMap<u32, Option<usize>>,
+    groups: Vec<Group>,
+    /// Whether a clip or playlist could not be read.
+    failed: bool,
+}
+
+impl Walk<'_> {
+    /// Reads the pages of the playlists movie object `object` plays for
+    /// index title `title`.
+    fn title(&mut self, source: &mut dyn MediaSource, title: u32, object: usize) -> Result<()> {
+        for number in start_playlists(self.disc.objects, &[object]) {
+            if let Some(known) = self.playlists.get(&number) {
+                if let Some(group) = known.and_then(|at| self.groups.get_mut(at))
+                    && !group.titles.contains(&title)
+                {
+                    group.titles.push(title);
+                }
                 continue;
             }
-            if clips_read.len() > CLIP_LIMIT {
-                return Err(Unreadable);
+            if self.playlists.len() >= PLAYLIST_LIMIT {
+                return Ok(());
             }
-            let Some(file) = image.files.get(clip) else {
+            self.playlists.insert(number, None);
+            let id = format!("{number:05}");
+            let Some(file) = self.image.files.get(&format!("BDMV/PLAYLIST/{id}.MPLS")) else {
                 continue;
             };
-            if let Some(set) = display_set(source, file, &mut budget)? {
-                let pages = pages(
-                    &set,
-                    &background(&playlist, clip, set.pts),
-                    &disc,
-                    &mut budget,
-                )?;
-                if pages.is_empty() {
-                    return Ok(status(DiscMenuStatus::None));
-                }
-                return Ok(DiscMenu {
-                    status: DiscMenuStatus::Available,
+            let playlist = navigation::playlist(
+                &super::read_navigation(source, file, &mut self.navigation_budget)?,
+                id,
+            )?;
+            if let Some(pages) = self.playlist_pages(source, &playlist)?
+                && !pages.is_empty()
+            {
+                self.playlists.insert(number, Some(self.groups.len()));
+                self.groups.push(Group {
+                    playlist: number,
+                    titles: vec![title],
                     pages,
                 });
             }
         }
+        Ok(())
     }
-    Ok(status(DiscMenuStatus::None))
+
+    /// The pages of the first display set in the clips `playlist` plays;
+    /// `None` when none of them holds one.
+    fn playlist_pages(
+        &mut self,
+        source: &mut dyn MediaSource,
+        playlist: &DiscTitle,
+    ) -> Result<Option<Vec<MenuPage>>> {
+        // A play item whose stream table offers no interactive graphics is
+        // not read: a title's feature clips are passed over unread.
+        let clips = playlist
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| {
+                playlist
+                    .stream_tables
+                    .get(*at)
+                    .is_none_or(|table| !table.menus.is_empty())
+            })
+            .map(|(_, segment)| &segment.path)
+            .chain(playlist.subpaths.iter().flat_map(|path| &path.clips));
+        for clip in clips {
+            if !self.clips_read.insert(clip.clone()) {
+                continue;
+            }
+            if self.clips_read.len() > CLIP_LIMIT {
+                return Err(Unreadable);
+            }
+            let Some(file) = self.image.files.get(clip) else {
+                continue;
+            };
+            if let Some(set) = display_set(source, file, &mut self.budget)? {
+                let background = background(playlist, clip, set.pts);
+                return pages(&set, &background, self.disc, &mut self.budget).map(Some);
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Numbers the pages of every group in turn, and points each `page` target
+/// at the page its own graphics name, or at none when that page was not
+/// read.
+fn number_pages(groups: Vec<Group>) -> Vec<MenuPage> {
+    let mut pages = Vec::new();
+    for group in groups {
+        let first = pages.len();
+        let ids: BTreeMap<u8, u8> = group
+            .pages
+            .iter()
+            .enumerate()
+            .map(|(at, page)| (page.id, (first + at) as u8))
+            .collect();
+        for (at, mut page) in group.pages.into_iter().enumerate() {
+            if first + at >= PAGE_LIMIT {
+                return pages;
+            }
+            page.graphics_page = Some(page.id);
+            page.id = (first + at) as u8;
+            page.playlist = Some(group.playlist);
+            page.titles = group.titles.clone();
+            for target in page
+                .buttons
+                .iter_mut()
+                .flat_map(|button| &mut button.targets)
+            {
+                if target.kind == MenuTargetKind::Page {
+                    target.number = target
+                        .number
+                        .and_then(|number| u8::try_from(number).ok())
+                        .and_then(|number| ids.get(&number))
+                        .map(|id| u32::from(*id));
+                    target.computed |= target.number.is_none();
+                }
+            }
+            pages.push(page);
+        }
+    }
+    pages
 }
 
 /// The playlists the movie objects `starts` play, directly or through the
@@ -504,8 +665,7 @@ fn pages(
             height,
             background: background.clone(),
             buttons,
-            program_chain: None,
-            subpicture: None,
+            ..MenuPage::default()
         });
     }
     Ok(pages)
