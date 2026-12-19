@@ -32,6 +32,10 @@ is a released version.
   link to a chain without cells leads where its pre-commands lead. The
   64 MiB a menu may hold covers a DVD's chains as well, and the buttons of
   one menu take at most 1,048,576 command steps between them.
+- DVD titles are no longer held for commands that leave their cells as
+  authored; DVD program streams are read past navigation packets, sampled
+  from a title's first cell, and report cell sectors and the subpicture
+  palette.
 
 ## 0.4.1 - 2026-12-18
 
