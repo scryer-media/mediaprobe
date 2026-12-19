@@ -251,4 +251,19 @@ pub struct MenuTarget {
     /// video manager's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title_set: Option<u8>,
+    /// Blu-ray: the numbered index title whose movie object the commands
+    /// went on in on the way to the target, when they jumped to one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<u32>,
+    /// Where a `playlist` target comes, from 0, in the run of playlists one
+    /// path of the commands plays one after another, as a "play all"
+    /// button does; `None` when the path plays this one alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u16>,
+    /// Blu-ray: the mark a `playlist` target starts at, from 0, in the
+    /// playlist's mark table, which numbers its chapters'
+    /// [`id`](crate::Chapter::id)s; `None` when it starts at the beginning or
+    /// the mark is not known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mark: Option<u32>,
 }

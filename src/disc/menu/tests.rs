@@ -271,8 +271,10 @@ fn objects() -> Vec<u8> {
         vec![command(1, BRANCH, 2, 0, (true, false), 2, 0)],
         vec![
             command(2, COMPARE, 0, 0x02, (false, true), 3, 1),
-            command(1, BRANCH, 0, 1, (true, false), 3, 0),
+            command(1, BRANCH, 0, 1, (true, false), 4, 0),
             command(1, BRANCH, 2, 0, (true, false), 20, 0),
+            // Break: the object stops once the playlist ends.
+            command(0, BRANCH, 0, 2, (false, false), 0, 0),
             command(1, BRANCH, 2, 0, (true, false), 10, 0),
         ],
     ])
@@ -648,11 +650,14 @@ fn the_titles_a_page_leads_to_add_the_pages_their_playlists_carry() {
             (2, Some(3), Some(0), vec![2]),
         ]
     );
+    // The jump to title 2 goes on in its movie object, to the playlist it
+    // plays.
     assert_eq!(
         menu.pages[0].buttons[0].targets,
         [MenuTarget {
-            kind: MenuTargetKind::Title,
-            number: Some(2),
+            kind: MenuTargetKind::Playlist,
+            number: Some(3),
+            title: Some(2),
             ..Default::default()
         }]
     );

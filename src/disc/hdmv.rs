@@ -6,8 +6,18 @@
 //! so a comparison of a register the button set is decided; a comparison of
 //! anything else takes both branches, and a target that depends on such a
 //! value is reported as computed.
+//!
+//! The walk follows what libbluray's `hdmv_vm.c` does. A jump or call to a
+//! numbered index title goes on in that title's movie object, the general
+//! purpose registers kept, since a jump keeps them. A movie object's play
+//! command suspends the object until the playlist ends, and the object then
+//! goes on with its next command (`_suspend_for_play_pl`,
+//! `_resume_from_play_pl`); so the walk goes on past it too, and the
+//! playlists one path plays one after another are reported as a run. What
+//! the path does after it has played something other than a playlist (a
+//! jump to a menu, a computed jump) ends the run and is not a target.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::{MenuTarget, MenuTargetKind};
 
@@ -87,14 +97,22 @@ const STEP_LIMIT: usize = 4096;
 const OPEN_PATH_LIMIT: usize = 256;
 /// Targets one button reports.
 pub(super) const TARGET_LIMIT: usize = 64;
+/// Playlists one run reports.
+const RUN_LIMIT: u16 = 32;
 
 /// What a button's commands run in: the disc's movie objects and what its
 /// index offers.
+#[derive(Clone, Copy)]
 pub(super) struct Disc<'a> {
     /// Each movie object's commands, by object number.
     pub objects: &'a [Vec<Command>],
     /// Numbered titles in the index.
     pub titles: u32,
+    /// The movie object of each numbered index title, from title 1; `None`
+    /// for a title that runs no movie object.
+    pub title_objects: &'a [Option<usize>],
+    /// The playlists known to carry menu pages.
+    pub menus: &'a BTreeSet<u32>,
     pub top_menu: bool,
     pub first_play: bool,
 }
@@ -107,6 +125,17 @@ impl Disc<'_> {
             0xffff => self.first_play,
             _ => title <= self.titles,
         }
+    }
+
+    /// The movie object a jump to numbered index title `title` goes on in.
+    /// The top menu and first play are menus, not followed.
+    fn title_object(&self, title: u32) -> Option<usize> {
+        let at = usize::try_from(title.checked_sub(1)?).ok()?;
+        self.title_objects
+            .get(at)
+            .copied()
+            .flatten()
+            .filter(|object| *object < self.objects.len())
     }
 }
 
@@ -128,6 +157,13 @@ struct Path {
     subtitle: Option<u16>,
     /// Whether the path took a branch it could not decide.
     computed: bool,
+    /// The index title the path last jumped or called into.
+    title: Option<u32>,
+    /// The playlists the path has played so far, in order.
+    plays: Vec<Found>,
+    /// The one target the path started, when it ended on something other
+    /// than a playlist.
+    started: Option<Found>,
 }
 
 impl Path {
@@ -177,9 +213,111 @@ impl Path {
             audio: self.audio,
             subtitle: self.subtitle,
             computed: self.computed || number.is_none(),
+            title: self.title,
             ..MenuTarget::default()
         }
     }
+
+    /// Notes a target the path starts, unless it already played something:
+    /// what follows a playlist is not what the button starts. The path ends
+    /// there.
+    fn start(&mut self, target: MenuTarget) {
+        if self.plays.is_empty() && self.started.is_none() {
+            let known = target.number.is_some();
+            self.started = Some(Found { target, known });
+        }
+    }
+
+    /// Notes that the path plays `target`, whose own values are `known`; a
+    /// repeat of the playlist it just played is the same playback.
+    fn play(&mut self, target: MenuTarget, known: bool) {
+        let same =
+            |last: &Found| last.target.kind == target.kind && last.target.number == target.number;
+        if !self.plays.last().is_some_and(same) && self.plays.len() < usize::from(RUN_LIMIT) {
+            self.plays.push(Found { target, known });
+        }
+    }
+
+    /// What the path ended with: its playlists, numbered in their run when
+    /// there is more than one, or the one target it started.
+    fn outcome(&mut self) -> Vec<Found> {
+        let plays = std::mem::take(&mut self.plays);
+        if plays.is_empty() {
+            return self.started.take().into_iter().collect();
+        }
+        let run = plays.len() > 1;
+        plays
+            .into_iter()
+            .enumerate()
+            .map(|(at, found)| Found {
+                target: MenuTarget {
+                    sequence: run.then_some(at as u16),
+                    ..found.target
+                },
+                ..found
+            })
+            .collect()
+    }
+}
+
+/// A target one path reaches, and whether its own values (its number, the
+/// mark it starts at) are known whatever branch led to it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Found {
+    target: MenuTarget,
+    known: bool,
+}
+
+/// Adds `target` once, within [`TARGET_LIMIT`].
+fn add(targets: &mut Vec<MenuTarget>, target: MenuTarget) {
+    if targets.len() < TARGET_LIMIT && !targets.contains(&target) {
+        targets.push(target);
+    }
+}
+
+/// The targets of every path. When every path ends with the same targets,
+/// the branches the walk could not decide do not change where the button
+/// leads, so those targets are not computed for them; the streams the paths
+/// select are kept only when they agree too.
+fn agreed(outcomes: Vec<Vec<Found>>, cut: bool) -> Vec<MenuTarget> {
+    let place = |found: &Found| MenuTarget {
+        computed: false,
+        audio: None,
+        subtitle: None,
+        ..found.target
+    };
+    let same = !cut
+        && outcomes.windows(2).all(|pair| {
+            pair[0].len() == pair[1].len()
+                && pair[0].iter().map(place).eq(pair[1].iter().map(place))
+        });
+    let mut targets = Vec::new();
+    if same && let Some(first) = outcomes.first() {
+        for (at, found) in first.iter().enumerate() {
+            let streams = |pick: fn(&MenuTarget) -> Option<u16>| {
+                let value = pick(&found.target);
+                outcomes
+                    .iter()
+                    .all(|outcome| pick(&outcome[at].target) == value)
+                    .then_some(value)
+                    .flatten()
+            };
+            add(
+                &mut targets,
+                MenuTarget {
+                    computed: !found.known,
+                    audio: streams(|target| target.audio),
+                    subtitle: streams(|target| target.subtitle),
+                    ..found.target
+                },
+            );
+        }
+        return targets;
+    }
+    for found in outcomes.into_iter().flatten() {
+        add(&mut targets, found.target);
+    }
+    targets
 }
 
 /// The two operand values a command uses; an operand the command does not
@@ -249,11 +387,17 @@ fn stream_operand(path: &Path, immediate: bool, value: u32) -> (Option<u32>, Opt
 }
 
 /// What one button's commands can start, in the order the walk finds them,
-/// with repeats left out. A movie object a button jumps to or calls is
-/// followed, not reported, unless its number is not known.
+/// with repeats left out. A movie object or numbered title a button jumps to
+/// or calls is followed, not reported, unless its number is not known; the
+/// playlists it then plays are what the button leads to, a run of them
+/// numbered in order and ending where it comes back to a menu's playlist.
+/// Branches the walk cannot decide are followed both ways; when they all
+/// end the same, the button leads there for certain.
 pub(super) fn button_targets(commands: &[Command], disc: &Disc<'_>) -> Vec<MenuTarget> {
-    let mut targets = Vec::<MenuTarget>::new();
-    let mut seen = HashSet::new();
+    let mut outcomes: Vec<Vec<Found>> = Vec::new();
+    // Each state walked, and the path that walked it.
+    let mut seen = HashMap::new();
+    let mut paths = 0usize;
     let mut open = vec![Path {
         code: Code::Button,
         pc: 0,
@@ -261,18 +405,25 @@ pub(super) fn button_targets(commands: &[Command], disc: &Disc<'_>) -> Vec<MenuT
         audio: None,
         subtitle: None,
         computed: false,
+        title: None,
+        plays: Vec::new(),
+        started: None,
     }];
     let mut steps = 0;
-    let add = |targets: &mut Vec<MenuTarget>, target: MenuTarget| {
-        if targets.len() < TARGET_LIMIT && !targets.contains(&target) {
-            targets.push(target);
-        }
-    };
     while let Some(mut path) = open.pop() {
+        paths += 1;
+        let mut repeated = false;
         loop {
             steps += 1;
-            if steps > STEP_LIMIT || targets.len() >= TARGET_LIMIT {
-                // What is left is not followed; say so once.
+            if steps > STEP_LIMIT || outcomes.len() >= TARGET_LIMIT {
+                // What is left is not followed; say so once. A run cut short
+                // is not known to end where it was cut.
+                let mut outcome = path.outcome();
+                for found in &mut outcome {
+                    found.target.computed = true;
+                }
+                outcomes.push(outcome);
+                let mut targets = agreed(outcomes, true);
                 add(
                     &mut targets,
                     MenuTarget {
@@ -283,9 +434,14 @@ pub(super) fn button_targets(commands: &[Command], disc: &Disc<'_>) -> Vec<MenuT
                 );
                 return targets;
             }
-            if !seen.insert(path.clone()) {
+            if let Some(walker) = seen.get(&path) {
+                // The same state was walked before. On this path it is a
+                // loop, which ends the path here; on another, what follows
+                // is that path's.
+                repeated = *walker != paths;
                 break;
             }
+            seen.insert(path.clone(), paths);
             let code = match path.code {
                 Code::Button => commands,
                 Code::Object(object) => &disc.objects[object],
@@ -314,21 +470,24 @@ pub(super) fn button_targets(commands: &[Command], disc: &Disc<'_>) -> Vec<MenuT
                         // The player refuses the jump and goes on.
                         Some(_) => {}
                         None => {
-                            add(&mut targets, path.target(MenuTargetKind::Object, None));
+                            path.start(path.target(MenuTargetKind::Object, None));
                             break;
                         }
                     },
                     JUMP_TITLE | CALL_TITLE => match destination {
                         Some(title) if disc.title_valid(title) => {
-                            add(
-                                &mut targets,
-                                path.target(MenuTargetKind::Title, Some(title)),
-                            );
+                            if let Some(object) = disc.title_object(title) {
+                                path.title = Some(title);
+                                path.code = Code::Object(object);
+                                path.pc = 0;
+                                continue;
+                            }
+                            path.start(path.target(MenuTargetKind::Title, Some(title)));
                             break;
                         }
                         Some(_) => {}
                         None => {
-                            add(&mut targets, path.target(MenuTargetKind::Title, None));
+                            path.start(path.target(MenuTargetKind::Title, None));
                             break;
                         }
                     },
@@ -338,11 +497,30 @@ pub(super) fn button_targets(commands: &[Command], disc: &Disc<'_>) -> Vec<MenuT
                 (GROUP_BRANCH, BRANCH_PLAY) => match command.branch {
                     // A button may not change the playlist; the player goes on.
                     PLAY_PLAYLIST | PLAY_PLAYLIST_AT_ITEM | PLAY_PLAYLIST_AT_MARK if !button => {
-                        add(
-                            &mut targets,
-                            path.target(MenuTargetKind::Playlist, destination),
-                        );
-                        break;
+                        // A mark the commands cannot name leaves where the
+                        // playlist starts unknown.
+                        let mark = (command.branch == PLAY_PLAYLIST_AT_MARK).then_some(source);
+                        let target = MenuTarget {
+                            mark: mark.flatten(),
+                            ..path.target(MenuTargetKind::Playlist, destination)
+                        };
+                        let known = destination.is_some() && mark.is_none_or(|mark| mark.is_some());
+                        let target = MenuTarget {
+                            computed: target.computed || !known,
+                            ..target
+                        };
+                        let menu = destination.is_some_and(|number| disc.menus.contains(&number));
+                        // A menu's playlist plays until one of its buttons
+                        // leads on: what follows it is not this run.
+                        if menu && !path.plays.is_empty() {
+                            break;
+                        }
+                        path.play(target, known);
+                        // A playlist the path cannot name, or a menu, ends
+                        // what it can follow.
+                        if destination.is_none() || menu {
+                            break;
+                        }
                     }
                     // Within the menu's own playlist, or back to the object
                     // that played it: nothing this walk can name.
@@ -422,7 +600,7 @@ pub(super) fn button_targets(commands: &[Command], disc: &Disc<'_>) -> Vec<MenuT
                                 path.register(command.source & 0x0fff)
                                     .map(|value| value & 0xff)
                             };
-                            add(&mut targets, path.target(MenuTargetKind::Page, page));
+                            path.start(path.target(MenuTargetKind::Page, page));
                         }
                         break;
                     }
@@ -431,8 +609,11 @@ pub(super) fn button_targets(commands: &[Command], disc: &Disc<'_>) -> Vec<MenuT
                 _ => {}
             }
         }
+        if !repeated {
+            outcomes.push(path.outcome());
+        }
     }
-    targets
+    agreed(outcomes, false)
 }
 
 #[cfg(test)]
@@ -462,6 +643,8 @@ pub(super) mod tests {
         bytes
     }
 
+    static NO_MENUS: BTreeSet<u32> = BTreeSet::new();
+
     fn decoded(bytes: &[[u8; 12]]) -> Vec<Command> {
         bytes.iter().map(Command::decode).collect()
     }
@@ -470,6 +653,8 @@ pub(super) mod tests {
         Disc {
             objects,
             titles: 4,
+            title_objects: &[],
+            menus: &NO_MENUS,
             top_menu: true,
             first_play: true,
         }
@@ -509,7 +694,7 @@ pub(super) mod tests {
         // Object 0 plays playlist 10 when register 3 is 1, otherwise 20.
         let objects = vec![decoded(&[
             command(2, GROUP_COMPARE, 0, 0x02, (false, true), 3, 1),
-            command(1, GROUP_BRANCH, BRANCH_GOTO, GOTO_GOTO, (true, false), 3, 0),
+            command(1, GROUP_BRANCH, BRANCH_GOTO, GOTO_GOTO, (true, false), 4, 0),
             command(
                 1,
                 GROUP_BRANCH,
@@ -517,6 +702,16 @@ pub(super) mod tests {
                 PLAY_PLAYLIST,
                 (true, false),
                 20,
+                0,
+            ),
+            // The object goes on once the playlist ends: it stops here.
+            command(
+                0,
+                GROUP_BRANCH,
+                BRANCH_GOTO,
+                GOTO_BREAK,
+                (false, false),
+                0,
                 0,
             ),
             command(
@@ -575,7 +770,7 @@ pub(super) mod tests {
     fn a_register_nobody_set_leaves_the_target_computed() {
         let objects = vec![decoded(&[
             command(2, GROUP_COMPARE, 0, 0x02, (false, true), 3, 1),
-            command(1, GROUP_BRANCH, BRANCH_GOTO, GOTO_GOTO, (true, false), 3, 0),
+            command(1, GROUP_BRANCH, BRANCH_GOTO, GOTO_GOTO, (true, false), 4, 0),
             command(
                 1,
                 GROUP_BRANCH,
@@ -583,6 +778,16 @@ pub(super) mod tests {
                 PLAY_PLAYLIST,
                 (true, false),
                 20,
+                0,
+            ),
+            // The object goes on once the playlist ends: it stops here.
+            command(
+                0,
+                GROUP_BRANCH,
+                BRANCH_GOTO,
+                GOTO_BREAK,
+                (false, false),
+                0,
                 0,
             ),
             command(
@@ -700,6 +905,258 @@ pub(super) mod tests {
             ),
         ]);
         assert_eq!(button_targets(&refused, &disc(&[]))[0].number, Some(0),);
+    }
+
+    fn jump_title(title: u32) -> [u8; 12] {
+        command(
+            1,
+            GROUP_BRANCH,
+            BRANCH_JUMP,
+            JUMP_TITLE,
+            (true, false),
+            title,
+            0,
+        )
+    }
+
+    fn jump_title_in(register: u32) -> [u8; 12] {
+        command(
+            1,
+            GROUP_BRANCH,
+            BRANCH_JUMP,
+            JUMP_TITLE,
+            (false, false),
+            register,
+            0,
+        )
+    }
+
+    fn jump_object(object: u32) -> [u8; 12] {
+        command(
+            1,
+            GROUP_BRANCH,
+            BRANCH_JUMP,
+            JUMP_OBJECT,
+            (true, false),
+            object,
+            0,
+        )
+    }
+
+    fn play(playlist: u32) -> [u8; 12] {
+        command(
+            1,
+            GROUP_BRANCH,
+            BRANCH_PLAY,
+            PLAY_PLAYLIST,
+            (true, false),
+            playlist,
+            0,
+        )
+    }
+
+    fn set(register: u32, value: u32) -> [u8; 12] {
+        command(2, GROUP_SET, SET_SET, 0x01, (false, true), register, value)
+    }
+
+    /// Runs the next command only when `register` holds `value`.
+    fn when(register: u32, value: u32) -> [u8; 12] {
+        command(2, GROUP_COMPARE, 0, 0x02, (false, true), register, value)
+    }
+
+    fn titled<'a>(disc: Disc<'a>, title_objects: &'a [Option<usize>]) -> Disc<'a> {
+        Disc {
+            title_objects,
+            ..disc
+        }
+    }
+
+    fn played(number: u32, title: Option<u32>, sequence: Option<u16>) -> MenuTarget {
+        MenuTarget {
+            title,
+            sequence,
+            ..playlist(number, false)
+        }
+    }
+
+    #[test]
+    fn an_episode_button_leads_through_its_title_to_the_playlist_it_plays() {
+        // Titles 1 and 2 each play their own episode, then go back to the
+        // top menu; title 3 plays the episode register 1 names.
+        let objects = vec![
+            decoded(&[play(1), jump_title(0)]),
+            decoded(&[play(2), jump_title(0)]),
+            decoded(&[when(1, 1), play(1), when(1, 2), play(2), jump_title(0)]),
+        ];
+        let disc = titled(disc(&objects), &[Some(0), Some(1), Some(2)]);
+        assert_eq!(
+            button_targets(&decoded(&[jump_title(2)]), &disc),
+            [played(2, Some(2), None)]
+        );
+        // A register the button sets is kept across the jump to the title.
+        assert_eq!(
+            button_targets(&decoded(&[set(1, 2), jump_title(3)]), &disc),
+            [played(2, Some(3), None)]
+        );
+        // Through movie objects first.
+        let objects = vec![
+            decoded(&[jump_object(1)]),
+            decoded(&[jump_title(1)]),
+            decoded(&[play(7), jump_title(0)]),
+        ];
+        let disc = titled(super::tests::disc(&objects), &[Some(2)]);
+        assert_eq!(
+            button_targets(&decoded(&[jump_object(0)]), &disc),
+            [played(7, Some(1), None)]
+        );
+        // The top menu is a menu: it is reported, not followed.
+        assert_eq!(
+            button_targets(&decoded(&[jump_title(0)]), &disc)[0].kind,
+            MenuTargetKind::Title
+        );
+    }
+
+    #[test]
+    fn a_play_all_button_reports_its_playlists_as_one_run_in_order() {
+        // Title 4 plays three episodes one after another.
+        let objects = vec![
+            decoded(&[play(1), jump_title(0)]),
+            decoded(&[play(2), jump_title(0)]),
+            decoded(&[play(3), jump_title(0)]),
+            decoded(&[play(1), play(2), play(3), jump_title(0)]),
+        ];
+        let disc = titled(disc(&objects), &[Some(0), Some(1), Some(2), Some(3)]);
+        assert_eq!(
+            button_targets(&decoded(&[jump_title(4)]), &disc),
+            [
+                played(1, Some(4), Some(0)),
+                played(2, Some(4), Some(1)),
+                played(3, Some(4), Some(2)),
+            ]
+        );
+        // Each episode's title goes on to the next while register 0 says
+        // play all: the button that sets it plays the run, the one that
+        // clears it plays one episode.
+        let objects = vec![
+            decoded(&[play(1), when(0, 1), jump_title(2), jump_title(0)]),
+            decoded(&[play(2), when(0, 1), jump_title(3), jump_title(0)]),
+            decoded(&[play(3), jump_title(0)]),
+        ];
+        let disc = titled(super::tests::disc(&objects), &[Some(0), Some(1), Some(2)]);
+        assert_eq!(
+            button_targets(&decoded(&[set(0, 1), jump_title(1)]), &disc),
+            [
+                played(1, Some(1), Some(0)),
+                played(2, Some(2), Some(1)),
+                played(3, Some(3), Some(2)),
+            ]
+        );
+        assert_eq!(
+            button_targets(&decoded(&[set(0, 0), jump_title(2)]), &disc),
+            [played(2, Some(2), None)]
+        );
+    }
+
+    /// Plays `playlist` from the mark `register` holds.
+    fn play_at_mark_in(playlist: u32, register: u32) -> [u8; 12] {
+        command(
+            2,
+            GROUP_BRANCH,
+            BRANCH_PLAY,
+            PLAY_PLAYLIST_AT_MARK,
+            (true, false),
+            playlist,
+            register,
+        )
+    }
+
+    #[test]
+    fn a_scene_button_leads_to_the_mark_its_title_plays_from() {
+        // The feature's title plays from the mark register 1 holds; each
+        // scene button sets it first.
+        let objects = vec![decoded(&[play_at_mark_in(3, 1), jump_title(0)])];
+        let disc = titled(disc(&objects), &[Some(0)]);
+        assert_eq!(
+            button_targets(&decoded(&[set(1, 7), jump_title(1)]), &disc),
+            [MenuTarget {
+                mark: Some(7),
+                ..played(3, Some(1), None)
+            }]
+        );
+        // A mark nothing set is not known.
+        let target = &button_targets(&decoded(&[jump_title(1)]), &disc)[0];
+        assert_eq!(
+            (target.number, target.mark, target.computed),
+            (Some(3), None, true)
+        );
+    }
+
+    #[test]
+    fn branches_the_walk_cannot_decide_do_not_matter_when_they_meet_again() {
+        // The title first sets a stream by a player setting the walk does
+        // not know; either way it plays playlist 1.
+        let objects = vec![decoded(&[when(9, 1), set(2, 4), play(1), jump_title(0)])];
+        let disc = titled(disc(&objects), &[Some(0)]);
+        assert_eq!(
+            button_targets(&decoded(&[jump_title(1)]), &disc),
+            [played(1, Some(1), None)]
+        );
+    }
+
+    #[test]
+    fn a_run_ends_where_it_comes_back_to_a_menu() {
+        // Title 1 plays its episode and goes on to title 2, the episode
+        // menu, whose playlist carries menu pages.
+        let objects = vec![
+            decoded(&[play(1), jump_title(2)]),
+            decoded(&[play(5), jump_title(0)]),
+        ];
+        let menus = BTreeSet::from([5]);
+        let disc = Disc {
+            menus: &menus,
+            ..titled(disc(&objects), &[Some(0), Some(1)])
+        };
+        assert_eq!(
+            button_targets(&decoded(&[jump_title(1)]), &disc),
+            [played(1, Some(1), None)]
+        );
+        // A button that goes straight to the menu's title leads to it.
+        assert_eq!(
+            button_targets(&decoded(&[jump_title(2)]), &disc),
+            [played(5, Some(2), None)]
+        );
+    }
+
+    #[test]
+    fn a_jump_the_commands_compute_stays_unresolved() {
+        let objects = vec![decoded(&[play(1), jump_title(0)])];
+        let disc = titled(disc(&objects), &[Some(0)]);
+        // A title from a register nothing set.
+        assert_eq!(
+            button_targets(&decoded(&[jump_title_in(5)]), &disc),
+            [MenuTarget {
+                kind: MenuTargetKind::Title,
+                computed: true,
+                ..Default::default()
+            }]
+        );
+        // A title chosen by a register nothing set: both ways, computed.
+        let objects = vec![
+            decoded(&[play(1), jump_title(0)]),
+            decoded(&[play(2), jump_title(0)]),
+        ];
+        let disc = titled(super::tests::disc(&objects), &[Some(0), Some(1)]);
+        let mut targets =
+            button_targets(&decoded(&[when(9, 1), jump_title(1), jump_title(2)]), &disc);
+        targets.sort_by_key(|target| target.number);
+        assert!(targets.iter().all(|target| target.computed));
+        assert_eq!(
+            targets
+                .iter()
+                .map(|target| target.number)
+                .collect::<Vec<_>>(),
+            [Some(1), Some(2)]
+        );
     }
 
     #[test]

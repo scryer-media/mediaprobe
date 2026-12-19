@@ -13,7 +13,7 @@
 //! (`_decode_interactive_composition`, `_decode_page`, `_decode_bog`,
 //! `_decode_button`); no code is copied.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::{Seek, SeekFrom};
 use std::ops::RangeInclusive;
 
@@ -140,9 +140,17 @@ fn read_menu(folder: &mut dyn DiscFolder, language: Option<&str>) -> Result<Disc
         objects,
         &mut navigation_budget,
     )?)?;
+    let title_objects: Vec<Option<usize>> = index
+        .titles
+        .iter()
+        .map(|entry| entry.movie_object.map(usize::from))
+        .collect();
+    let no_menus = BTreeSet::new();
     let disc = hdmv::Disc {
         objects: &objects,
         titles: index.titles.len() as u32,
+        title_objects: &title_objects,
+        menus: &no_menus,
         top_menu: index.top_menu.is_some(),
         first_play: index.first_play.is_some(),
     };
@@ -171,8 +179,14 @@ fn read_menu(folder: &mut dyn DiscFolder, language: Option<&str>) -> Result<Disc
                 .flat_map(|page| &page.buttons)
                 .flat_map(|b| &b.targets)
             {
-                let (MenuTargetKind::Title, Some(next)) = (target.kind, target.number) else {
-                    continue;
+                // The title a target plays through, or the title it is.
+                let next = match (target.kind, target.title) {
+                    (_, Some(title)) => title,
+                    (MenuTargetKind::Title, None) => match target.number {
+                        Some(title) => title,
+                        None => continue,
+                    },
+                    _ => continue,
                 };
                 let entry = match next {
                     TOP_MENU => index.top_menu.as_ref(),
@@ -188,7 +202,29 @@ fn read_menu(folder: &mut dyn DiscFolder, language: Option<&str>) -> Result<Disc
             }
         }
     }
-    let Walk { groups, failed, .. } = walk;
+    let Walk {
+        mut groups,
+        failed,
+        playlists,
+        ..
+    } = walk;
+    // With every menu's playlist known, each button is followed again: a
+    // run of playlists ends where it comes back to a menu.
+    let menus: BTreeSet<u32> = playlists
+        .iter()
+        .filter_map(|(number, group)| group.map(|_| *number))
+        .collect();
+    let disc = hdmv::Disc {
+        menus: &menus,
+        ..disc
+    };
+    for group in &mut groups {
+        for (page, commands) in group.pages.iter_mut().zip(&group.commands) {
+            for (button, commands) in page.buttons.iter_mut().zip(commands) {
+                button.targets = hdmv::button_targets(commands, &disc);
+            }
+        }
+    }
     if groups.is_empty() {
         return Ok(status(if failed {
             DiscMenuStatus::Unreadable
@@ -207,6 +243,8 @@ struct Group {
     playlist: u32,
     titles: Vec<u32>,
     pages: Vec<MenuPage>,
+    /// Each page's buttons' commands.
+    commands: Vec<Vec<Vec<Command>>>,
 }
 
 /// The walk over the titles a menu reaches, and what it has read so far.
@@ -248,7 +286,7 @@ impl Walk<'_> {
                 &super::read_navigation(source, file, &mut self.navigation_budget)?,
                 id,
             )?;
-            if let Some(pages) = self.playlist_pages(source, &playlist)?
+            if let Some((pages, commands)) = self.playlist_pages(source, &playlist)?
                 && !pages.is_empty()
             {
                 self.playlists.insert(number, Some(self.groups.len()));
@@ -256,6 +294,7 @@ impl Walk<'_> {
                     playlist: number,
                     titles: vec![title],
                     pages,
+                    commands,
                 });
             }
         }
@@ -268,7 +307,7 @@ impl Walk<'_> {
         &mut self,
         source: &mut dyn MediaSource,
         playlist: &DiscTitle,
-    ) -> Result<Option<Vec<MenuPage>>> {
+    ) -> Result<Option<Paged>> {
         // A play item whose stream table offers no interactive graphics is
         // not read: a title's feature clips are passed over unread. Each
         // clip says whether its play item's table declares graphics.
@@ -616,6 +655,9 @@ fn skip_effects(reader: &mut Reader<'_>) -> Result<()> {
     Ok(())
 }
 
+/// A composition's pages, and each page's buttons' commands.
+type Paged = (Vec<MenuPage>, Vec<Vec<Vec<Command>>>);
+
 /// The pages of a display set's composition, with their buttons' images and
 /// targets.
 fn pages(
@@ -623,7 +665,7 @@ fn pages(
     background: &MenuBackground,
     disc: &hdmv::Disc<'_>,
     budget: &mut usize,
-) -> Result<Vec<MenuPage>> {
+) -> Result<Paged> {
     let composition = set.composition.as_deref().ok_or(Unreadable)?;
     let mut header = Reader {
         bytes: composition,
@@ -650,6 +692,7 @@ fn pages(
         return Err(Unreadable);
     }
     let mut pages = Vec::with_capacity(count);
+    let mut all_commands = Vec::with_capacity(count);
     for _ in 0..count {
         let id = reader.u8()?;
         reader.skip(1 + 8)?;
@@ -658,6 +701,7 @@ fn pages(
         reader.skip(1 + 2 + 2)?;
         let palette = set.palettes.get(&reader.u8()?);
         let mut buttons = Vec::new();
+        let mut commands = Vec::new();
         for _ in 0..reader.u8()? {
             reader.skip(2)?;
             let count = usize::from(reader.u8()?);
@@ -665,7 +709,9 @@ fn pages(
                 return Err(Unreadable);
             }
             for _ in 0..count {
-                buttons.push(button(&mut reader, set, palette, disc, budget)?);
+                let (button, its) = button(&mut reader, set, palette, disc, budget)?;
+                buttons.push(button);
+                commands.push(its);
             }
         }
         pages.push(MenuPage {
@@ -676,8 +722,9 @@ fn pages(
             buttons,
             ..MenuPage::default()
         });
+        all_commands.push(commands);
     }
-    Ok(pages)
+    Ok((pages, all_commands))
 }
 
 /// One button: where it is, its images, and what its commands lead to.
@@ -687,7 +734,7 @@ fn button(
     palette: Option<&Box<[u8; PALETTE_BYTES]>>,
     disc: &hdmv::Disc<'_>,
     budget: &mut usize,
-) -> Result<MenuButton> {
+) -> Result<(MenuButton, Vec<Command>)> {
     let id = reader.u16()?;
     reader.skip(2)?;
     let auto_action = reader.u8()? & 0x80 != 0;
@@ -713,7 +760,8 @@ fn button(
         .get(&normal)
         .and_then(|object| object_size(object))
         .unwrap_or_default();
-    Ok(MenuButton {
+    let targets = hdmv::button_targets(&commands, disc);
+    let button = MenuButton {
         id,
         auto_action,
         rect: MenuRect {
@@ -726,8 +774,9 @@ fn button(
         selected_image: object_image(set, selected, palette, budget)?,
         activated_image: object_image(set, activated, palette, budget)?,
         highlight: None,
-        targets: hdmv::button_targets(&commands, disc),
-    })
+        targets,
+    };
+    Ok((button, commands))
 }
 
 /// An object's width and height, from its header.
