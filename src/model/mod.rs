@@ -1175,8 +1175,8 @@ pub struct DiscTitle {
     pub chapters: Vec<Chapter>,
     /// The title's streams.
     pub streams: Vec<StreamDetail>,
-    /// A DVD title's subpicture palette: the 16 colours its program chain
-    /// declares, each `0x00YYCrCb`; empty for other disc formats.
+    /// A DVD title's subpicture palette: the 16 colours its program chains
+    /// declare, each `0x00YYCrCb`; empty for other disc formats.
     pub subpicture_palette: Vec<u32>,
     /// The report for inspecting this title.
     pub report: ProbeReport,

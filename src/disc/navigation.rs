@@ -669,6 +669,66 @@ pub(super) struct DvdCell {
     pub first_sector: u32,
     pub last_sector: u32,
 }
+
+/// The most program chains one DVD title is read through, and the most
+/// cells it plays across them. Far past what an authored title uses; they
+/// bound the work and the memory a hostile table can ask for.
+const MAX_DVD_TITLE_CHAINS: usize = 999;
+const MAX_DVD_TITLE_CELLS: usize = 4096;
+
+/// `title` held for `code`: it lists no cells.
+fn dvd_held(mut title: DiscTitle, code: &str, message: &str) -> Result<(DiscTitle, Vec<DvdCell>)> {
+    title.segments.clear();
+    title.report.status = ProbeStatus::Unsupported;
+    warning(&mut title.report, code, message);
+    Ok((title, vec![]))
+}
+
+/// Program chain `id` of the title set's chain table `table`, which lists
+/// `pgc_count`: from its offset to the next chain's, at least its fixed
+/// part. `ends` holds the table's chain offsets, sorted; it is filled, and
+/// every offset checked, on the first call.
+fn dvd_chain<'a>(
+    table: &'a [u8],
+    pgc_count: usize,
+    id: u16,
+    ends: &mut Vec<usize>,
+) -> Result<&'a [u8]> {
+    if id == 0 || usize::from(id) > pgc_count {
+        return Err(ImageError::Malformed("DVD missing PGC"));
+    }
+    let entries = bounded(table, 8, pgc_count * 8)?;
+    let pgc_at = u32be(entries, (usize::from(id) - 1) * 8 + 4)? as usize;
+    if ends.is_empty() {
+        for entry in entries.as_chunks::<8>().0 {
+            let offset = u32be(entry, 4)? as usize;
+            if offset < 8 + entries.len() || offset >= table.len() {
+                ends.clear();
+                return Err(ImageError::Malformed("DVD PGC reference bounds"));
+            }
+            ends.push(offset);
+        }
+        ends.sort_unstable();
+    }
+    let pgc_end = ends
+        .get(ends.partition_point(|offset| *offset <= pgc_at))
+        .copied()
+        .unwrap_or(table.len());
+    table
+        .get(pgc_at..pgc_end)
+        .filter(|pgc| pgc.len() >= 236)
+        .ok_or(ImageError::Malformed("short DVD PGC"))
+}
+
+/// The title `reference` names in its title set's information file `data`,
+/// with the cells it plays in order. A title whose parts run through
+/// several program chains is one title when its structure alone gives the
+/// play order: each chain's next link names the chain the following parts
+/// are in, the last links to none of them, no chain is entered twice, no
+/// command can leave or reorder the cells, there are no angles, and the
+/// chains share their streams and palette. The first chain plays from the
+/// first part's program, each later one from its first program. Anything
+/// else is held with its warning code and lists no cells.
 pub(super) fn dvd_title(
     data: &[u8],
     reference: &DvdReference,
@@ -710,229 +770,295 @@ pub(super) fn dvd_title(
         .get(start..end)
         .filter(|parts| start >= 8 + offsets.len() && !parts.is_empty() && parts.len() % 4 == 0)
         .ok_or(ImageError::Malformed("DVD PTT references"))?;
-    let pgc_id = u16be(parts, 0)?;
-    if parts
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .any(|part| u16be(part, 0).ok() != Some(pgc_id))
-    {
-        title.report.status = ProbeStatus::Unsupported;
-        warning(
-            &mut title.report,
-            warning::DVD_MULTIPLE_PGCS,
-            "Title spans program chains requiring navigation inspection",
+    // The chains the parts name, in the parts' order: each a run of
+    // consecutive parts in one chain. Parts that return to a chain they
+    // left play it twice or out of the order its links give.
+    let mut runs: Vec<(u16, std::ops::Range<usize>)> = Vec::new();
+    let mut named = std::collections::BTreeSet::new();
+    for (index, part) in parts.as_chunks::<4>().0.iter().enumerate() {
+        let id = u16be(part, 0)?;
+        match runs.last_mut() {
+            Some((last, range)) if *last == id => range.end = index + 1,
+            _ => {
+                if runs.len() >= MAX_DVD_TITLE_CHAINS {
+                    return Err(ImageError::Malformed("DVD title chain count"));
+                }
+                if !named.insert(id) {
+                    return dvd_held(
+                        title,
+                        warning::DVD_PGC_REVISITED,
+                        "Title returns to a program chain it has left",
+                    );
+                }
+                runs.push((id, index..index + 1));
+            }
+        }
+    }
+    let chained = runs.len() > 1;
+    if chained && reference.angles != 1 {
+        return dvd_held(
+            title,
+            warning::DVD_PGC_CHAIN_ANGLES,
+            "Title of several program chains has angles",
         );
-        return Ok((title, vec![]));
     }
     let table = dvd_table(data, 0xcc)?;
     let pgc_count = usize::from(u16be(table, 0)?);
-    if pgc_id == 0 || usize::from(pgc_id) > pgc_count {
-        return Err(ImageError::Malformed("DVD missing PGC"));
+    let mut ends = Vec::new();
+    let mut chains = Vec::with_capacity(runs.len());
+    for (id, _) in &runs {
+        chains.push(dvd_chain(table, pgc_count, *id, &mut ends)?);
     }
-    let entries = bounded(table, 8, pgc_count * 8)?;
-    let pgc_at = u32be(entries, (usize::from(pgc_id) - 1) * 8 + 4)? as usize;
-    let mut pgc_end = table.len();
-    for entry in entries.as_chunks::<8>().0 {
-        let offset = u32be(entry, 4)? as usize;
-        if offset < 8 + entries.len() || offset >= table.len() {
-            return Err(ImageError::Malformed("DVD PGC reference bounds"));
+    let first = *chains
+        .first()
+        .ok_or(ImageError::Malformed("DVD PTT references"))?;
+    if chained {
+        // Each chain links on to the next the parts name: the chains play
+        // in the parts' order and no command chooses it.
+        for (pair, ids) in chains.windows(2).zip(runs.windows(2)) {
+            if u16be(pair[0], 0x9c)? != ids[1].0 {
+                return dvd_held(
+                    title,
+                    warning::DVD_MULTIPLE_PGCS,
+                    "Title's program chains are not linked in the order its parts list them",
+                );
+            }
         }
-        if offset > pgc_at {
-            pgc_end = pgc_end.min(offset);
-        }
-    }
-    let pgc = table
-        .get(pgc_at..pgc_end)
-        .filter(|pgc| pgc.len() >= 236)
-        .ok_or(ImageError::Malformed("short DVD PGC"))?;
-    if pgc[163] != 0 || pgc[162] != 0 {
-        title.report.status = ProbeStatus::Unsupported;
-        warning(
-            &mut title.report,
-            warning::DVD_INTERACTIVE_PGC,
-            "PGC uses a still or non-sequential playback mode",
-        );
-        return Ok((title, vec![]));
-    }
-    let program_at = usize::from(u16be(pgc, 230)?);
-    let cell_at = usize::from(u16be(pgc, 232)?);
-    let programs = bounded(pgc, program_at, usize::from(pgc[2]))?;
-    let cells = bounded(pgc, cell_at, usize::from(pgc[3]) * 24)?;
-    let mut regions = vec![(program_at, programs.len()), (cell_at, cells.len())];
-    let positions_at = usize::from(u16be(pgc, 234)?);
-    let mut positions: &[u8] = &[];
-    if positions_at != 0 {
-        positions = bounded(pgc, positions_at, usize::from(pgc[3]) * 4)?;
-        regions.push((positions_at, positions.len()));
-    }
-    if programs.is_empty()
-        || programs.iter().any(|cell| *cell == 0 || *cell > pgc[3])
-        || programs.windows(2).any(|pair| pair[0] >= pair[1])
-    {
-        return Err(ImageError::Malformed(
-            "DVD program ordering or cell reference",
-        ));
-    }
-    let first_program = u16be(parts, 2)?;
-    let first_cell = programs
-        .get(
-            usize::from(first_program)
-                .checked_sub(1)
-                .ok_or(ImageError::Malformed("zero DVD starting program"))?,
-        )
-        .copied()
-        .ok_or(ImageError::Malformed("DVD starting program outside chain"))?;
-    let mut previous_program = None;
-    for part in parts.as_chunks::<4>().0 {
-        let program = u16be(part, 2)?;
-        if program == 0
-            || usize::from(program) > programs.len()
-            || previous_program.is_some_and(|previous| previous >= program)
-        {
-            return Err(ImageError::Malformed(
-                "DVD chapter programs are not sequential",
-            ));
-        }
-        previous_program = Some(program);
-    }
-    let command_at = usize::from(u16be(pgc, 228)?);
-    if command_at != 0 {
-        let header = bounded(pgc, command_at, 8)?;
-        let pre = usize::from(u16be(header, 0)?);
-        let post = usize::from(u16be(header, 2)?);
-        let cell = usize::from(u16be(header, 4)?);
-        let count = pre + post + cell;
-        if count > 255 {
-            return Err(ImageError::Malformed("DVD command count exceeds 255"));
-        }
-        let commands = bounded(pgc, command_at, 8 + count * 8)?;
-        regions.push((command_at, commands.len()));
-        let commands = commands[8..].as_chunks::<8>().0;
-        if !dvd_commands_keep_cells(&commands[..pre], DvdCommandBlock::Pre)
-            || !dvd_commands_keep_cells(&commands[pre..pre + post], DvdCommandBlock::Post)
-            || commands[pre + post..]
-                .iter()
-                .any(|command| *command != [0; 8])
-        {
-            title.report.status = ProbeStatus::Unsupported;
-            warning(
-                &mut title.report,
-                warning::DVD_PGC_COMMANDS,
-                "Playback commands require DVD navigation interpretation",
+        let last = chains.last().copied().unwrap_or(first);
+        if named.contains(&u16be(last, 0x9c)?) {
+            return dvd_held(
+                title,
+                warning::DVD_PGC_LOOP,
+                "Title's last program chain links back into the title",
             );
         }
-    }
-    regions.sort_unstable();
-    let mut region_end = 236;
-    for (start, length) in regions {
-        if start < region_end {
-            return Err(ImageError::Malformed("overlapping DVD PGC structures"));
+        // One stream list and one subtitle palette describe the title.
+        if chains
+            .iter()
+            .any(|pgc| pgc[12..156] != first[12..156] || pgc[0xa4..0xe4] != first[0xa4..0xe4])
+        {
+            return dvd_held(
+                title,
+                warning::DVD_PGC_STREAMS_DIFFER,
+                "Title's program chains differ in their streams or subtitle colours",
+            );
         }
-        region_end = start + length;
     }
     let mut duration = 0.0;
-    let mut cell_starts = Vec::new();
     let mut selected = Vec::new();
-    let mut in_angle_block = false;
-    for (index, cell) in cells.as_chunks::<24>().0.iter().enumerate() {
-        cell_starts.push(duration);
-        if index + 1 < usize::from(first_cell) {
-            continue;
+    let mut commands_held = false;
+    for (position, ((_, run), pgc)) in runs.iter().zip(&chains).enumerate() {
+        let pgc = *pgc;
+        let parts = &parts[run.start * 4..run.end * 4];
+        if pgc[163] != 0 || pgc[162] != 0 {
+            return dvd_held(
+                title,
+                warning::DVD_INTERACTIVE_PGC,
+                "PGC uses a still or non-sequential playback mode",
+            );
         }
-        let block_type = (cell[0] >> 4) & 3;
-        let block_mode = cell[0] >> 6;
-        if block_type == 1 {
-            if block_mode == 1 {
-                in_angle_block = true;
-            } else if in_angle_block && matches!(block_mode, 2 | 3) {
-                if block_mode == 3 {
-                    in_angle_block = false;
-                }
-                continue;
-            } else {
-                return Err(ImageError::Malformed("DVD angle cell sequence"));
+        let program_at = usize::from(u16be(pgc, 230)?);
+        let cell_at = usize::from(u16be(pgc, 232)?);
+        let programs = bounded(pgc, program_at, usize::from(pgc[2]))?;
+        let cells = bounded(pgc, cell_at, usize::from(pgc[3]) * 24)?;
+        let mut regions = vec![(program_at, programs.len()), (cell_at, cells.len())];
+        let positions_at = usize::from(u16be(pgc, 234)?);
+        let mut positions: &[u8] = &[];
+        if positions_at != 0 {
+            positions = bounded(pgc, positions_at, usize::from(pgc[3]) * 4)?;
+            regions.push((positions_at, positions.len()));
+        }
+        if programs.is_empty()
+            || programs.iter().any(|cell| *cell == 0 || *cell > pgc[3])
+            || programs.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(ImageError::Malformed(
+                "DVD program ordering or cell reference",
+            ));
+        }
+        // The title starts at its first part's program; a chain it links on
+        // to plays from its own first program.
+        let first_program = if position == 0 { u16be(parts, 2)? } else { 1 };
+        let first_cell = programs
+            .get(
+                usize::from(first_program)
+                    .checked_sub(1)
+                    .ok_or(ImageError::Malformed("zero DVD starting program"))?,
+            )
+            .copied()
+            .ok_or(ImageError::Malformed("DVD starting program outside chain"))?;
+        let mut previous_program = None;
+        for part in parts.as_chunks::<4>().0 {
+            let program = u16be(part, 2)?;
+            if program == 0
+                || usize::from(program) > programs.len()
+                || previous_program.is_some_and(|previous| previous >= program)
+            {
+                return Err(ImageError::Malformed(
+                    "DVD chapter programs are not sequential",
+                ));
             }
-        } else if block_type != 0 || in_angle_block {
-            return Err(ImageError::Malformed("DVD cell block type"));
+            previous_program = Some(program);
         }
-        if cell[0] & 4 != 0 {
-            title.report.status = ProbeStatus::Unsupported;
-            warning(
-                &mut title.report,
-                warning::DVD_INTERLEAVED_ANGLE,
-                "Interleaved angle units require NAV packet mapping",
-            );
+        let command_at = usize::from(u16be(pgc, 228)?);
+        if command_at != 0 {
+            let header = bounded(pgc, command_at, 8)?;
+            let pre = usize::from(u16be(header, 0)?);
+            let post = usize::from(u16be(header, 2)?);
+            let cell = usize::from(u16be(header, 4)?);
+            let count = pre + post + cell;
+            if count > 255 {
+                return Err(ImageError::Malformed("DVD command count exceeds 255"));
+            }
+            let commands = bounded(pgc, command_at, 8 + count * 8)?;
+            regions.push((command_at, commands.len()));
+            let commands = commands[8..].as_chunks::<8>().0;
+            // A chain the title links on from may not leave the title after
+            // its cells either: its post-commands are judged as a pre block.
+            let post_block = if position + 1 == runs.len() {
+                DvdCommandBlock::Post
+            } else {
+                DvdCommandBlock::Pre
+            };
+            if !dvd_commands_keep_cells(&commands[..pre], DvdCommandBlock::Pre)
+                || !dvd_commands_keep_cells(&commands[pre..pre + post], post_block)
+                || commands[pre + post..]
+                    .iter()
+                    .any(|command| *command != [0; 8])
+            {
+                title.report.status = ProbeStatus::Unsupported;
+                if !commands_held {
+                    commands_held = true;
+                    warning(
+                        &mut title.report,
+                        warning::DVD_PGC_COMMANDS,
+                        "Playback commands require DVD navigation interpretation",
+                    );
+                }
+            }
         }
-        if cell[2] != 0 || cell[3] != 0 || cell[1] & 0x40 != 0 {
-            title.report.status = ProbeStatus::Unsupported;
-            warning(
-                &mut title.report,
-                warning::DVD_CELL_NAVIGATION,
-                "Cell requires a command or interactive still",
-            );
+        regions.sort_unstable();
+        let mut region_end = 236;
+        for (start, length) in regions {
+            if start < region_end {
+                return Err(ImageError::Malformed("overlapping DVD PGC structures"));
+            }
+            region_end = start + length;
         }
-        let first_sector = u32be(cell, 8)?;
-        let last_unit_sector = u32be(cell, 16)?;
-        let last_sector = u32be(cell, 20)?;
-        if last_sector < first_sector {
-            return Err(ImageError::Malformed("DVD cell sector ordering"));
-        }
-        let seconds = dvd_time(&cell[4..8])?;
-        title.segments.push(DiscSegment {
-            path: format!(
-                "VIDEO_TS/VTS_{:02}_TITLE.VOB#{}-{}",
-                reference.set, first_sector, last_sector
-            ),
-            in_seconds: 0.0,
-            out_seconds: seconds,
-            angle: 1,
-            sequence_id: None,
-            dvd_cell: Some(crate::DvdCell {
+        // Where each of the chain's cells starts on the title's timeline.
+        let mut cell_starts = Vec::new();
+        let mut in_angle_block = false;
+        for (index, cell) in cells.as_chunks::<24>().0.iter().enumerate() {
+            cell_starts.push(duration);
+            if index + 1 < usize::from(first_cell) {
+                continue;
+            }
+            let block_type = (cell[0] >> 4) & 3;
+            let block_mode = cell[0] >> 6;
+            if chained && block_type != 0 {
+                return dvd_held(
+                    title,
+                    warning::DVD_PGC_CHAIN_ANGLES,
+                    "Title of several program chains has angles",
+                );
+            }
+            if block_type == 1 {
+                if block_mode == 1 {
+                    in_angle_block = true;
+                } else if in_angle_block && matches!(block_mode, 2 | 3) {
+                    if block_mode == 3 {
+                        in_angle_block = false;
+                    }
+                    continue;
+                } else {
+                    return Err(ImageError::Malformed("DVD angle cell sequence"));
+                }
+            } else if block_type != 0 || in_angle_block {
+                return Err(ImageError::Malformed("DVD cell block type"));
+            }
+            if selected.len() >= MAX_DVD_TITLE_CELLS {
+                return Err(ImageError::Malformed("DVD title cell count"));
+            }
+            if cell[0] & 4 != 0 {
+                title.report.status = ProbeStatus::Unsupported;
+                warning(
+                    &mut title.report,
+                    warning::DVD_INTERLEAVED_ANGLE,
+                    "Interleaved angle units require NAV packet mapping",
+                );
+            }
+            if cell[2] != 0 || cell[3] != 0 || cell[1] & 0x40 != 0 {
+                title.report.status = ProbeStatus::Unsupported;
+                warning(
+                    &mut title.report,
+                    warning::DVD_CELL_NAVIGATION,
+                    "Cell requires a command or interactive still",
+                );
+            }
+            let first_sector = u32be(cell, 8)?;
+            let last_unit_sector = u32be(cell, 16)?;
+            let last_sector = u32be(cell, 20)?;
+            if last_sector < first_sector {
+                return Err(ImageError::Malformed("DVD cell sector ordering"));
+            }
+            let seconds = dvd_time(&cell[4..8])?;
+            title.segments.push(DiscSegment {
+                path: format!(
+                    "VIDEO_TS/VTS_{:02}_TITLE.VOB#{}-{}",
+                    reference.set, first_sector, last_sector
+                ),
+                in_seconds: 0.0,
+                out_seconds: seconds,
+                angle: 1,
+                sequence_id: None,
+                dvd_cell: Some(crate::DvdCell {
+                    first_sector,
+                    last_sector,
+                    last_unit_sector,
+                    vob_id: positions
+                        .get(index * 4..index * 4 + 2)
+                        .map_or(0, |id| u16::from_be_bytes([id[0], id[1]])),
+                    cell_id: positions.get(index * 4 + 3).copied().unwrap_or(0),
+                    seamless: cell[0] & 0x08 != 0,
+                    stc_discontinuity: cell[0] & 0x02 != 0,
+                    start_90k: None,
+                    end_90k: None,
+                }),
+            });
+            duration += seconds;
+            selected.push(DvdCell {
                 first_sector,
                 last_sector,
-                last_unit_sector,
-                vob_id: positions
-                    .get(index * 4..index * 4 + 2)
-                    .map_or(0, |id| u16::from_be_bytes([id[0], id[1]])),
-                cell_id: positions.get(index * 4 + 3).copied().unwrap_or(0),
-                seamless: cell[0] & 0x08 != 0,
-                stc_discontinuity: cell[0] & 0x02 != 0,
-                start_90k: None,
-                end_90k: None,
-            }),
-        });
-        duration += seconds;
-        selected.push(DvdCell {
-            first_sector,
-            last_sector,
-        });
+            });
+        }
+        if in_angle_block {
+            return Err(ImageError::Malformed("unfinished DVD angle block"));
+        }
+        for part in parts.as_chunks::<4>().0 {
+            let program = usize::from(u16be(part, 2)?);
+            let cell = *programs
+                .get(
+                    program
+                        .checked_sub(1)
+                        .ok_or(ImageError::Malformed("zero DVD program reference"))?,
+                )
+                .ok_or(ImageError::Malformed("DVD chapter program reference"))?;
+            let start = *cell_starts
+                .get(
+                    usize::from(cell)
+                        .checked_sub(1)
+                        .ok_or(ImageError::Malformed("zero DVD cell reference"))?,
+                )
+                .ok_or(ImageError::Malformed("DVD chapter cell reference"))?;
+            title.chapters.push(Chapter {
+                id: (title.chapters.len() + 1).to_string(),
+                start_seconds: start,
+                ..Default::default()
+            });
+        }
     }
-    if in_angle_block {
-        return Err(ImageError::Malformed("unfinished DVD angle block"));
-    }
-    for (index, part) in parts.as_chunks::<4>().0.iter().enumerate() {
-        let program = usize::from(u16be(part, 2)?);
-        let cell = *programs
-            .get(
-                program
-                    .checked_sub(1)
-                    .ok_or(ImageError::Malformed("zero DVD program reference"))?,
-            )
-            .ok_or(ImageError::Malformed("DVD chapter program reference"))?;
-        let start = *cell_starts
-            .get(
-                usize::from(cell)
-                    .checked_sub(1)
-                    .ok_or(ImageError::Malformed("zero DVD cell reference"))?,
-            )
-            .ok_or(ImageError::Malformed("DVD chapter cell reference"))?;
-        title.chapters.push(Chapter {
-            id: (index + 1).to_string(),
-            start_seconds: start,
-            ..Default::default()
-        });
-    }
+    // The chains share their streams and palette (checked above).
+    let pgc = first;
     title.duration_seconds = Some(duration);
     title.subpicture_palette = pgc[0xa4..0xe4]
         .as_chunks::<4>()

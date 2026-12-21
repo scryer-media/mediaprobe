@@ -1973,3 +1973,304 @@ fn a_part_reads_only_what_its_playlist_read_and_an_unplayable_playlist_lists_non
     assert!(!not_sampled(&disc.titles[4]));
     assert!(part_read < parent_read, "{part_read} {parent_read}");
 }
+
+/// Where chain `index` of `count` sits in [`dvd_chains`]' title set.
+fn dvd_chain_at(count: usize, index: usize) -> usize {
+    4096 + 8 + 8 * count + 400 * index
+}
+
+/// A disc whose one title runs through `chains`, each the seconds of its
+/// cells, one program per cell, and whose parts are `parts` (chain,
+/// program). The cells' sectors count up from 0 across the chains, and
+/// each chain links on to the next.
+fn dvd_chains(chains: &[&[u8]], parts: &[(u16, u16)]) -> (Vec<u8>, Vec<u8>) {
+    let (vmg, mut vts) = dvd_navigation();
+    vts[2048..].fill(0);
+    be16(&mut vts, 2048, 1);
+    be32(&mut vts, 2052, 11 + 4 * parts.len() as u32);
+    be32(&mut vts, 2056, 12);
+    for (index, (chain, program)) in parts.iter().enumerate() {
+        be16(&mut vts, 2060 + index * 4, *chain);
+        be16(&mut vts, 2062 + index * 4, *program);
+    }
+    let count = chains.len();
+    be16(&mut vts, 4096, count as u16);
+    be32(&mut vts, 4100, (dvd_chain_at(count, count) - 4097) as u32);
+    let mut sector = 0;
+    for (index, cells) in chains.iter().enumerate() {
+        let at = dvd_chain_at(count, index);
+        be32(&mut vts, 4108 + index * 8, (at - 4096) as u32);
+        let pgc = &mut vts[at..at + 400];
+        pgc[2] = cells.len() as u8;
+        pgc[3] = cells.len() as u8;
+        be16(pgc, 12, 0x8000);
+        be16(pgc, 14, 0x8100);
+        be32(pgc, 28, 0x8000_0000);
+        be32(pgc, 0xa4, 0x0010_8080);
+        if index + 1 < count {
+            be16(pgc, 0x9c, index as u16 + 2);
+        }
+        be16(pgc, 230, 236);
+        be16(pgc, 232, 240);
+        for (cell_index, seconds) in cells.iter().enumerate() {
+            pgc[236 + cell_index] = cell_index as u8 + 1;
+            let cell = &mut pgc[240 + cell_index * 24..264 + cell_index * 24];
+            cell[6] = *seconds;
+            cell[7] = 0x40;
+            be32(cell, 8, sector);
+            be32(cell, 16, sector);
+            be32(cell, 20, sector);
+            sector += 1;
+        }
+    }
+    (vmg, vts)
+}
+
+/// The title [`dvd_chains`]' disc holds, read from its navigation.
+fn dvd_chained_title(vmg: &[u8], vts: &[u8]) -> (DiscTitle, Vec<navigation::DvdCell>) {
+    let reference = navigation::dvd_titles(vmg).unwrap().remove(0);
+    navigation::dvd_title(vts, &reference).unwrap()
+}
+
+/// The code a held title carries, after checking it lists no cells.
+fn dvd_chained_hold(vmg: &[u8], vts: &[u8]) -> String {
+    let (title, cells) = dvd_chained_title(vmg, vts);
+    assert_eq!(title.report.status, ProbeStatus::Unsupported);
+    assert!(cells.is_empty() && title.segments.is_empty());
+    assert_eq!(title.report.warnings.len(), 1);
+    title.report.warnings[0].code.clone()
+}
+
+fn dvd_chained_sectors(title: &DiscTitle) -> Vec<(u32, u32)> {
+    title
+        .segments
+        .iter()
+        .map(|segment| {
+            let cell = segment.dvd_cell.unwrap();
+            (cell.first_sector, cell.last_sector)
+        })
+        .collect()
+}
+
+#[test]
+fn a_dvd_title_through_two_linked_chains_is_one_title_with_their_cells_in_order() {
+    let (vmg, vts) = dvd_chains(&[&[1, 2], &[3]], &[(1, 1), (1, 2), (2, 1)]);
+    let (title, cells) = dvd_chained_title(&vmg, &vts);
+    assert_eq!(title.report.status, ProbeStatus::Incomplete);
+    assert!(title.report.warnings.is_empty());
+    assert_eq!(dvd_chained_sectors(&title), [(0, 0), (1, 1), (2, 2)]);
+    assert_eq!(
+        cells
+            .iter()
+            .map(|cell| (cell.first_sector, cell.last_sector))
+            .collect::<Vec<_>>(),
+        [(0, 0), (1, 1), (2, 2)]
+    );
+    assert_eq!(title.duration_seconds, Some(6.0));
+    assert_eq!(
+        title
+            .chapters
+            .iter()
+            .map(|chapter| (
+                chapter.id.as_str(),
+                chapter.start_seconds,
+                chapter.end_seconds
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("1", 0.0, Some(1.0)),
+            ("2", 1.0, Some(3.0)),
+            ("3", 3.0, Some(6.0))
+        ]
+    );
+    assert_eq!(title.subpicture_palette[0], 0x0010_8080);
+    assert!(!title.streams.is_empty());
+
+    // Read from the image, each cell keeps its own byte range of the title
+    // set's video and the title's media is read through all of them.
+    let bytes = iso(&[
+        ("VIDEO_TS/VIDEO_TS.IFO", vmg),
+        ("VIDEO_TS/VTS_01_0.IFO", vts),
+        ("VIDEO_TS/VTS_01_1.VOB", dvd_cell_payload().repeat(3)),
+    ]);
+    let analysis = inspect(
+        &mut Cursor::new(bytes),
+        Default::default(),
+        ProbeDepth::Full,
+    )
+    .unwrap();
+    assert_eq!(analysis.report.status, ProbeStatus::Complete);
+    let disc = analysis.disc.unwrap();
+    assert_eq!(disc.titles[0].report.status, ProbeStatus::Complete);
+    assert_eq!(
+        disc.titles[0]
+            .segments
+            .iter()
+            .map(|segment| segment.path.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "VIDEO_TS/VTS_01_TITLE.VOB#0-0",
+            "VIDEO_TS/VTS_01_TITLE.VOB#1-1",
+            "VIDEO_TS/VTS_01_TITLE.VOB#2-2"
+        ]
+    );
+}
+
+#[test]
+fn a_dvd_chapter_may_run_across_a_chain_boundary_and_times_add_up_across_chains() {
+    // The title starts at the first chain's second program; the chains it
+    // links on to play from their first. Its second part starts in the
+    // middle of the second chain, so its first runs from the first chain
+    // into the second.
+    let (vmg, vts) = dvd_chains(&[&[1, 2], &[3, 4], &[5]], &[(1, 2), (2, 2), (3, 1)]);
+    let (title, cells) = dvd_chained_title(&vmg, &vts);
+    assert_eq!(title.report.status, ProbeStatus::Incomplete);
+    assert_eq!(
+        dvd_chained_sectors(&title),
+        [(1, 1), (2, 2), (3, 3), (4, 4)]
+    );
+    assert_eq!(cells.len(), 4);
+    assert_eq!(title.duration_seconds, Some(14.0));
+    assert_eq!(
+        title
+            .segments
+            .iter()
+            .map(|segment| segment.out_seconds)
+            .sum::<f64>(),
+        14.0
+    );
+    assert_eq!(
+        title
+            .chapters
+            .iter()
+            .map(|chapter| (chapter.start_seconds, chapter.end_seconds))
+            .collect::<Vec<_>>(),
+        [(0.0, Some(5.0)), (5.0, Some(9.0)), (9.0, Some(14.0))]
+    );
+}
+
+#[test]
+fn a_dvd_title_whose_chains_loop_or_are_revisited_is_held() {
+    // The last chain links back to the first, or to itself.
+    for back in [1, 2] {
+        let (vmg, mut vts) = dvd_chains(&[&[1], &[2]], &[(1, 1), (2, 1)]);
+        be16(&mut vts, dvd_chain_at(2, 1) + 0x9c, back);
+        assert_eq!(dvd_chained_hold(&vmg, &vts), warning::DVD_PGC_LOOP);
+    }
+    // A last chain linking on out of the title is not a loop.
+    let (vmg, mut vts) = dvd_chains(&[&[1], &[2], &[3]], &[(1, 1), (2, 1)]);
+    be16(&mut vts, dvd_chain_at(3, 1) + 0x9c, 3);
+    assert_eq!(
+        dvd_chained_title(&vmg, &vts).0.report.status,
+        ProbeStatus::Incomplete
+    );
+    // The parts return to a chain they left.
+    let (vmg, vts) = dvd_chains(&[&[1, 2], &[3]], &[(1, 1), (2, 1), (1, 2)]);
+    assert_eq!(dvd_chained_hold(&vmg, &vts), warning::DVD_PGC_REVISITED);
+    // The parts name the same chain twice in a row only in one run.
+    let (vmg, vts) = dvd_chains(&[&[1], &[2]], &[(1, 1), (2, 1), (2, 1)]);
+    assert!(matches!(
+        navigation::dvd_title(&vts, &navigation::dvd_titles(&vmg).unwrap()[0]),
+        Err(ImageError::Malformed(
+            "DVD chapter programs are not sequential"
+        ))
+    ));
+}
+
+#[test]
+fn a_dvd_title_whose_chains_are_not_linked_in_part_order_is_held() {
+    // The first chain links to none, or past the second.
+    for next in [0, 3] {
+        let (vmg, mut vts) = dvd_chains(&[&[1], &[2], &[3]], &[(1, 1), (2, 1)]);
+        be16(&mut vts, dvd_chain_at(3, 0) + 0x9c, next);
+        assert_eq!(dvd_chained_hold(&vmg, &vts), warning::DVD_MULTIPLE_PGCS);
+    }
+    // The parts list the chains against their links.
+    let (vmg, vts) = dvd_chains(&[&[1], &[2]], &[(2, 1), (1, 1)]);
+    assert_eq!(dvd_chained_hold(&vmg, &vts), warning::DVD_MULTIPLE_PGCS);
+    // A part names a chain the table lacks.
+    let (vmg, vts) = dvd_chains(&[&[1]], &[(1, 1), (2, 1)]);
+    assert!(matches!(
+        navigation::dvd_title(&vts, &navigation::dvd_titles(&vmg).unwrap()[0]),
+        Err(ImageError::Malformed("DVD missing PGC"))
+    ));
+}
+
+#[test]
+fn a_dvd_title_of_several_chains_with_angles_is_held() {
+    // An angle block in a later chain.
+    let (vmg, mut vts) = dvd_chains(&[&[1], &[2, 3]], &[(1, 1), (2, 1)]);
+    let cells = dvd_chain_at(2, 1) + 240;
+    vts[cells] = 0x50;
+    vts[cells + 24] = 0xd0;
+    assert_eq!(dvd_chained_hold(&vmg, &vts), warning::DVD_PGC_CHAIN_ANGLES);
+    // The title is listed with angles.
+    let (mut vmg, vts) = dvd_chains(&[&[1], &[2]], &[(1, 1), (2, 1)]);
+    vmg[2057] = 2;
+    assert_eq!(dvd_chained_hold(&vmg, &vts), warning::DVD_PGC_CHAIN_ANGLES);
+}
+
+#[test]
+fn a_dvd_title_whose_chains_differ_or_can_leave_the_order_is_held() {
+    // Streams, then palette.
+    for byte in [14 + 1, 0xa4 + 3] {
+        let (vmg, mut vts) = dvd_chains(&[&[1], &[2]], &[(1, 1), (2, 1)]);
+        vts[dvd_chain_at(2, 1) + byte] ^= 1;
+        assert_eq!(
+            dvd_chained_hold(&vmg, &vts),
+            warning::DVD_PGC_STREAMS_DIFFER
+        );
+    }
+    // A later chain that is a still.
+    let (vmg, mut vts) = dvd_chains(&[&[1], &[2]], &[(1, 1), (2, 1)]);
+    vts[dvd_chain_at(2, 1) + 162] = 1;
+    assert_eq!(dvd_chained_hold(&vmg, &vts), warning::DVD_INTERACTIVE_PGC);
+
+    // A post-command block: the title's last chain may end the title with
+    // an exit, but a chain before it may not leave its link.
+    let exit = [0x30, 1, 0, 0, 0, 0, 0, 0];
+    for (chain, held) in [(0, true), (1, false)] {
+        let (vmg, mut vts) = dvd_chains(&[&[1], &[2]], &[(1, 1), (2, 1)]);
+        let at = dvd_chain_at(2, chain);
+        be16(&mut vts, at + 228, 300);
+        be16(&mut vts, at + 300 + 2, 1);
+        vts[at + 308..at + 316].copy_from_slice(&exit);
+        let (title, cells) = dvd_chained_title(&vmg, &vts);
+        assert_eq!(title.report.status == ProbeStatus::Unsupported, held);
+        assert_eq!(
+            title
+                .report
+                .warnings
+                .iter()
+                .map(|warning| warning.code.as_str())
+                .collect::<Vec<_>>(),
+            if held {
+                vec![warning::DVD_PGC_COMMANDS]
+            } else {
+                vec![]
+            }
+        );
+        assert_eq!(cells.len(), 2);
+    }
+}
+
+#[test]
+fn a_dvd_title_through_more_chains_than_the_bound_is_refused_before_reading_them() {
+    let (vmg, mut vts) = dvd_chains(&[&[1], &[2], &[3]], &[(1, 1), (2, 1), (3, 1)]);
+    assert_eq!(
+        dvd_chained_title(&vmg, &vts).0.report.status,
+        ProbeStatus::Incomplete
+    );
+    // A thousand parts, each in a chain of its own, most of them missing.
+    be32(&mut vts, 2052, 11 + 4 * 1000);
+    for part in 0..1000 {
+        be16(&mut vts, 2060 + part * 4, part as u16 + 1);
+        be16(&mut vts, 2062 + part * 4, 1);
+    }
+    be32(&mut vts, 0xcc, 0);
+    let reference = navigation::dvd_titles(&vmg).unwrap().remove(0);
+    assert!(matches!(
+        navigation::dvd_title(&vts, &reference),
+        Err(ImageError::Malformed("DVD title chain count"))
+    ));
+}
