@@ -1200,6 +1200,15 @@ impl MemoryFolder {
             read: Default::default(),
         }
     }
+
+    /// The clips read from, by path.
+    pub(super) fn clips_read(&self) -> Vec<String> {
+        self.read
+            .iter()
+            .filter(|path| path.starts_with("bdmv/stream/"))
+            .cloned()
+            .collect()
+    }
 }
 
 impl super::DiscFolder for MemoryFolder {
