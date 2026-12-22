@@ -715,7 +715,7 @@ fn pages(
         skip_effects(&mut reader)?;
         skip_effects(&mut reader)?;
         reader.skip(1 + 2 + 2)?;
-        let palette = set.palettes.get(&reader.u8()?);
+        let palette = set.palettes.get(&reader.u8()?).map(|palette| &**palette);
         let mut buttons = Vec::new();
         let mut commands = Vec::new();
         for _ in 0..reader.u8()? {
@@ -747,7 +747,7 @@ fn pages(
 fn button(
     reader: &mut Reader<'_>,
     set: &DisplaySet,
-    palette: Option<&Box<[u8; PALETTE_BYTES]>>,
+    palette: Option<&[u8; PALETTE_BYTES]>,
     disc: &hdmv::Disc<'_>,
     budget: &mut usize,
 ) -> Result<(MenuButton, Vec<Command>)> {
@@ -809,7 +809,7 @@ fn object_size(object: &[u8]) -> Option<(u16, u16)> {
 fn object_image(
     set: &DisplaySet,
     id: u16,
-    palette: Option<&Box<[u8; PALETTE_BYTES]>>,
+    palette: Option<&[u8; PALETTE_BYTES]>,
     budget: &mut usize,
 ) -> Result<Option<MenuImage>> {
     if id == NO_OBJECT {

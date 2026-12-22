@@ -743,8 +743,8 @@ fn the_menu_language_unit_is_the_callers_when_listed_and_else_the_first() {
     let vmg = &mut files[0].1;
     vmg.truncate(4096);
     let mut table = pgci_units(&[
-        (b"fr", &[title_menu.clone()]),
-        (b"de", &[Pgc::default(), title_menu]),
+        (b"fr", std::slice::from_ref(&title_menu)),
+        (b"de", &[Pgc::default(), title_menu.clone()]),
     ]);
     table.resize(table.len().next_multiple_of(2048), 0);
     vmg.extend(table);
