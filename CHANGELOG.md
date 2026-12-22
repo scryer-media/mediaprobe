@@ -3,8 +3,12 @@
 All notable changes to this project are documented in this file. Each heading
 is a released version.
 
-## 0.4.2 - 2026-12-18
+## 0.5.0 - 2026-12-22
 
+- Breaking: `DiscSegment` gains `dvd_cell`, and `DiscTitle` gains
+  `subpicture_palette` and `part_of`. Code that builds either struct with a
+  literal must set the new fields or end the literal with
+  `..Default::default()`.
 - `DiscReader` lists and reads the files of an ISO 9660 or UDF disc image or
   device through one seekable reader. It builds the inventory once,
   `files` yields each path with its length, `read_at` reads a file's bytes
