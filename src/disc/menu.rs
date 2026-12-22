@@ -206,16 +206,16 @@ fn read_menu(folder: &mut dyn DiscFolder, language: Option<&str>) -> Result<Disc
         }
     }
     let Walk {
-        mut groups,
-        failed,
-        playlists,
-        ..
+        mut groups, failed, ..
     } = walk;
     // With every menu's playlist known, each button is followed again: a
-    // run of playlists ends where it comes back to a menu.
-    let menus: BTreeSet<u32> = playlists
+    // run of playlists ends where it comes back to a menu. A playlist whose
+    // graphics are a pop-up menu is a title that plays through, not a menu
+    // to come back to.
+    let menus: BTreeSet<u32> = groups
         .iter()
-        .filter_map(|(number, group)| group.map(|_| *number))
+        .filter(|group| group.pages.iter().any(|page| !page.pop_up))
+        .map(|group| group.playlist)
         .collect();
     // The second pass has a budget of its own.
     let steps = Cell::new(hdmv::MENU_STEP_LIMIT);
@@ -725,8 +725,11 @@ fn pages(
         return Err(Unreadable);
     }
     let mut reader = header;
-    // A stream model of 0 (multiplexed) carries two timeouts.
-    if reader.u8()? & 0x80 == 0 {
+    // A stream model of 0 (multiplexed) carries two timeouts. The bit after
+    // it is the user interface model: 0 always on, 1 pop-up.
+    let models = reader.u8()?;
+    let pop_up = models & 0x40 != 0;
+    if models & 0x80 == 0 {
         reader.skip(10)?;
     }
     reader.skip(3)?;
@@ -763,6 +766,7 @@ fn pages(
             height,
             background: background.clone(),
             buttons,
+            pop_up,
             ..MenuPage::default()
         });
         all_commands.push(commands);

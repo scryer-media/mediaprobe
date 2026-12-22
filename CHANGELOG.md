@@ -23,7 +23,10 @@ is a released version.
   a Java object reports `java`, one without a menu `none`, and malformed,
   encrypted or oversized input `unreadable`. A read is bounded to 512 MiB,
   256 pages, 512 buttons a page, 4096 by 4096 pixels an image and 64 MiB
-  held for one menu. Available with `probe`.
+  held for one menu. Only the clips a playlist's stream tables say carry
+  menu graphics are read, so a menu can be read before a title's own clips
+  are there. A title's pop-up menu is listed too, its pages marked
+  `pop_up`. Available with `probe`.
 - `read_disc_menu` and `read_disc_menu_in` read a DVD's menus too: each menu
   program chain whose first cell shows a highlight is a page, with its
   buttons' places, highlight colours and the `MenuTarget`s their commands

@@ -182,7 +182,12 @@ fn button_bytes(button: &Button) -> Vec<u8> {
 /// A composition of pages, each a page id, palette id and groups of
 /// buttons, with the length field it states for what follows it.
 fn composition(pages: &[(u8, u8, Vec<Vec<Button>>)]) -> Vec<u8> {
-    let mut body = vec![0x80, 0, 0, 0, pages.len() as u8];
+    modelled_composition(0x80, pages)
+}
+
+/// A composition whose stream and user interface model byte is `models`.
+fn modelled_composition(models: u8, pages: &[(u8, u8, Vec<Vec<Button>>)]) -> Vec<u8> {
+    let mut body = vec![models, 0, 0, 0, pages.len() as u8];
     for (id, palette, groups) in pages {
         body.extend([*id, 0]);
         body.extend([0; 8]);
@@ -1022,4 +1027,67 @@ fn graphics_a_stream_table_places_in_a_subpath_leave_the_main_clips_unread() {
     assert_eq!(read(&missing).status, DiscMenuStatus::Unreadable);
     files[2].1 = tabled_playlist(&items(), &["00002"]);
     assert_eq!(read(&files).status, DiscMenuStatus::Unreadable);
+}
+
+#[test]
+fn a_title_s_pop_up_menu_does_not_change_where_a_menu_s_buttons_lead() {
+    // The top menu's buttons: title 1 plays playlist 3 and then 4; title 2
+    // plays 4 alone. Playlist 4 has graphics of its own, or none.
+    let top = vec![
+        composition(&[(
+            0,
+            0,
+            vec![vec![
+                button(1, 0xffff, 0xffff, vec![jump_title(1)]),
+                button(2, 0xffff, 0xffff, vec![jump_title(2)]),
+            ]],
+        )]),
+        end(),
+    ];
+    let with = |graphics: &[Vec<u8>]| {
+        let mut files = disc(
+            index(
+                Entry::Nothing,
+                Entry::Object(0),
+                &[Entry::Object(1), Entry::Object(2)],
+            ),
+            movie_objects(&[vec![play(2)], vec![play(3), play(4)], vec![play(4)]]),
+            clip(0x1400, &top),
+        );
+        files.push(("BDMV/PLAYLIST/00003.mpls", one_clip_playlist("00003")));
+        files.push(("BDMV/STREAM/00003.m2ts", clip(0x1011, &[])));
+        files.push(("BDMV/PLAYLIST/00004.mpls", one_clip_playlist("00004")));
+        files.push(("BDMV/STREAM/00004.m2ts", clip(0x1400, graphics)));
+        read(&files)
+    };
+    let numbers = |menu: &DiscMenu, button: usize| -> Vec<Option<u32>> {
+        let targets = &menu.pages[0].buttons[button].targets;
+        targets.iter().map(|target| target.number).collect()
+    };
+    let own = |models: u8| {
+        let back = button(1, 0xffff, 0xffff, vec![jump_title(0)]);
+        [
+            modelled_composition(models, &[(0, 0, vec![vec![back]])]),
+            end(),
+        ]
+    };
+
+    let without = with(&[]);
+    assert_eq!(without.pages.len(), 1);
+    assert_eq!(numbers(&without, 0), [Some(3), Some(4)]);
+    assert_eq!(numbers(&without, 1), [Some(4)]);
+
+    let pop_up = with(&own(0xc0));
+    assert_eq!(
+        pop_up.pages.iter().map(|p| p.pop_up).collect::<Vec<_>>(),
+        [false, true]
+    );
+    assert_eq!(pop_up.pages[1].playlist, Some(4));
+    assert_eq!(pop_up.pages[0], without.pages[0]);
+
+    // Pages always on show make the playlist a menu, where a run ends.
+    let menu = with(&own(0x80));
+    assert!(menu.pages.iter().all(|page| !page.pop_up));
+    assert_eq!(numbers(&menu, 0), [Some(3)]);
+    assert_eq!(numbers(&menu, 1), [Some(4)]);
 }
