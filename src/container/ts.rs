@@ -1604,6 +1604,130 @@ fn parse_pts_bytes(data: &[u8]) -> Option<u64> {
 }
 
 // ---------------------------------------------------------------------------
+// PES reassembly
+// ---------------------------------------------------------------------------
+
+/// Hands each packet of the transport stream `source` whose pid is in
+/// `pids` to `each`, in file order, until `each` returns `false`, the stream
+/// ends or `limit` bytes of it have been read. The packet layout (188, 192
+/// or 204 bytes) is detected as the probe detects it.
+///
+/// A stream that loses packet sync before its end and cannot regain it is
+/// malformed: it is no transport stream, or it is scrambled.
+pub(crate) fn each_packet(
+    source: &mut dyn crate::source::MediaSource,
+    pids: std::ops::RangeInclusive<u16>,
+    limit: u64,
+    mut each: impl FnMut(u16, &[u8; TS_PACKET_SIZE]) -> bool,
+) -> Result<(), ProbeError> {
+    let file_size = source.seek(SeekFrom::End(0)).map_err(ProbeError::from)?;
+    let mut file = std::io::BufReader::with_capacity(
+        READ_BUFFER_BYTES.min(file_size.saturating_add(1)) as usize,
+        source,
+    );
+    file.seek(SeekFrom::Start(0)).map_err(ProbeError::from)?;
+    let layout = detect_ts_packet_layout(&mut file, file_size)?;
+    let mut raw = vec![0; layout.raw_packet_size];
+    let mut packet = [0; TS_PACKET_SIZE];
+    let mut read = 0_u64;
+    while read < limit {
+        if !read_ts_packet(&mut file, layout, &mut raw, &mut packet)? {
+            let at = file.stream_position().map_err(ProbeError::from)?;
+            if file_size.saturating_sub(at) >= layout.raw_packet_size as u64 {
+                return Err(ProbeError::Malformed(
+                    "transport stream lost packet sync".into(),
+                ));
+            }
+            break;
+        }
+        read += layout.raw_packet_size as u64;
+        let pid = ts_pid(&packet);
+        if pids.contains(&pid) && !each(pid, &packet) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// One PES packet's payload and presentation time.
+pub(crate) struct Pes {
+    /// The presentation time in 90 kHz ticks; `None` when the header has none.
+    pub pts: Option<u64>,
+    /// The bytes after the PES header.
+    pub payload: Vec<u8>,
+}
+
+/// Reassembles one pid's PES packets from its transport packets.
+///
+/// A packet is complete when it holds the length its header declares. A
+/// packet that runs past that length, is cut off by the next packet's start,
+/// declares no length, or whose header does not fit its first transport
+/// packet is dropped, as are transport packets flagged with an error. So
+/// memory is bounded by the largest declarable PES packet, 64 KiB.
+#[derive(Default)]
+pub(crate) struct PesAssembler {
+    current: Option<Pes>,
+    /// Payload bytes the current packet's header declares.
+    expected: usize,
+}
+
+impl PesAssembler {
+    /// Takes the pid's next transport packet; returns the PES packet it
+    /// completes.
+    pub(crate) fn push(&mut self, packet: &[u8; TS_PACKET_SIZE]) -> Option<Pes> {
+        if packet[1] & 0x80 != 0 {
+            return None;
+        }
+        let payload = ts_payload(packet);
+        if payload.is_empty() {
+            return None;
+        }
+        if packet[1] & 0x40 != 0 {
+            self.current = None;
+            let (pes, expected) = Self::start(payload)?;
+            self.current = Some(pes);
+            self.expected = expected;
+        } else {
+            let current = self.current.as_mut()?;
+            current.payload.extend_from_slice(payload);
+        }
+        let length = self.current.as_ref()?.payload.len();
+        if length > self.expected {
+            self.current = None;
+        } else if length == self.expected {
+            return self.current.take();
+        }
+        None
+    }
+
+    /// The PES packet a unit start begins, and the payload length its header
+    /// declares.
+    fn start(payload: &[u8]) -> Option<(Pes, usize)> {
+        if payload.len() < 9 || payload[..3] != [0, 0, 1] {
+            return None;
+        }
+        let length = usize::from(u16::from_be_bytes([payload[4], payload[5]]));
+        let header = 9 + usize::from(payload[8]);
+        let expected = (length + 6).checked_sub(header).filter(|_| length != 0)?;
+        let body = payload.get(header..)?;
+        let pts = if payload[7] & 0x80 != 0 && header >= 14 {
+            parse_pts_bytes(&payload[9..14])
+        } else {
+            None
+        };
+        let mut bytes = Vec::with_capacity(expected);
+        bytes.extend_from_slice(body);
+        Some((
+            Pes {
+                pts,
+                payload: bytes,
+            },
+            expected,
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // TS packet helpers
 // ---------------------------------------------------------------------------
 

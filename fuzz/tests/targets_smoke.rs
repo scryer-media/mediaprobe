@@ -5,6 +5,36 @@
 
 use mediaprobe_fuzz::{build, inputs, params, targets};
 
+#[path = "../../tests/support/disc_image.rs"]
+mod disc_image;
+
+#[test]
+fn disc_reader_target_exercises_authored_files_and_truncated_media() {
+    let files = [
+        (
+            "BDMV/PLAYLIST/00001.MPLS",
+            disc_image::mpls(&[("00001", 0, 45_000)]),
+        ),
+        (
+            "BDMV/CLIPINF/00001.CLPI",
+            disc_image::clpi(20, 45_000, &[(0, 0)]),
+        ),
+    ];
+    for mut image in [
+        disc_image::iso(&files),
+        disc_image::udf_image::udf(&files, true),
+    ] {
+        let requested = mediaprobe_fuzz::shim::read_disc(std::io::Cursor::new(&image), 0, 7);
+        assert!(requested.0 > 0);
+        targets::disc(&image);
+        image[0] = 1;
+        targets::disc(&image);
+        image[..8].fill(0xff);
+        targets::disc(&image);
+        targets::disc(&image[..16 * 2048]);
+    }
+}
+
 const PAYLOADS: [&[u8]; 4] = [
     &[],
     &[0x00, 0x00, 0x03, 0x01, 0xFF],
@@ -155,4 +185,90 @@ fn packet_readers_agree_on_built_movies() {
             );
         }
     }
+}
+
+/// One record of a fuzzed disc folder: the pick byte, a little-endian
+/// length and the content.
+fn record(pick: u8, content: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![pick];
+    bytes.extend((content.len() as u16).to_le_bytes());
+    bytes.extend(content);
+    bytes
+}
+
+#[test]
+fn disc_menu_target_reads_an_authored_menu_and_noise() {
+    // The top menu runs movie object 0, which plays playlist 0.
+    let mut index = b"INDX0200".to_vec();
+    index.extend(40_u32.to_be_bytes());
+    index.resize(40, 0);
+    index.extend(26_u32.to_be_bytes());
+    index.extend([0; 12]);
+    index.extend([0x40, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0]);
+    index.extend([0, 0]);
+    let mut objects = b"MOBJ0200".to_vec();
+    objects.resize(40, 0);
+    objects.extend(22_u32.to_be_bytes());
+    objects.extend([0, 0, 0, 0, 0, 1, 0, 0, 0, 1]);
+    objects.extend([0x22, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // A composition of one page without buttons, then the end segment.
+    let mut composition = vec![0x18, 0, 38, 0x07, 0x80, 0x04, 0x38, 0x10, 0, 0, 0x80, 0xc0];
+    composition.extend([0, 0, 26, 0x80, 0, 0, 0, 1]);
+    composition.extend([
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0,
+    ]);
+    composition.extend([0x80, 0, 0]);
+    let input = [
+        record(0, &index),
+        record(1, &objects),
+        record(2, &disc_image::mpls(&[("00000", 0, 45_000)])),
+        record(0x47, &composition),
+    ]
+    .concat();
+    let files = [
+        ("BDMV/index.bdmv".to_string(), index.len() as u64, index),
+        (
+            "BDMV/MovieObject.bdmv".to_string(),
+            objects.len() as u64,
+            objects,
+        ),
+        (
+            "BDMV/PLAYLIST/00000.mpls".to_string(),
+            0,
+            disc_image::mpls(&[("00000", 0, 45_000)]),
+        ),
+        (
+            "BDMV/STREAM/00000.m2ts".to_string(),
+            0,
+            targets::graphics_clip(&composition),
+        ),
+    ]
+    .map(|(path, _, bytes)| (path, bytes.len() as u64, bytes));
+    let (menu, _) = mediaprobe_fuzz::shim::read_menu(&files);
+    assert_eq!(menu.status, mediaprobe::DiscMenuStatus::Available);
+    assert_eq!(menu.pages.len(), 1);
+    targets::disc_menu(&input);
+    for at in (0..input.len()).step_by(37) {
+        targets::disc_menu(&input[..at]);
+    }
+    targets::disc_menu(&[0x47, 0xff, 0x00]);
+    targets::disc_menu(&[0xff; 512]);
+}
+
+#[test]
+fn dvd_menu_target_takes_packs_and_noise() {
+    // A video manager with no titles, and a menu VOB of two packs.
+    let mut input = vec![0x00, 12, 0];
+    input.extend(b"DVDVIDEO-VMG");
+    let vob = [vec![0xbf, 0], vec![0xbd; 40]].concat();
+    input.extend([0x41, vob.len() as u8, 0]);
+    input.extend(&vob);
+    let packs = targets::dvd_packs(&vob);
+    assert_eq!(packs.len(), 2048);
+    assert_eq!(packs[..4], [0, 0, 1, 0xba]);
+    targets::dvd_menu(&input);
+    for at in 0..input.len() {
+        targets::dvd_menu(&input[..at]);
+    }
+    targets::dvd_menu(&[0xff; 512]);
 }

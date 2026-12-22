@@ -175,8 +175,19 @@ warning_codes! {
     BLURAY_STILL = "bluray_still";
     /// A DVD title needs navigation commands to be executed.
     DVD_DYNAMIC_NAVIGATION = "dvd_dynamic_navigation";
-    /// A DVD title spans several program chains.
+    /// A DVD title spans several program chains whose links do not join
+    /// them in the order its parts list them.
     DVD_MULTIPLE_PGCS = "dvd_multiple_pgcs";
+    /// A DVD title's parts return to a program chain they have left.
+    DVD_PGC_REVISITED = "dvd_pgc_revisited";
+    /// A DVD title's last program chain links back to one of the title's
+    /// own chains, so the title loops.
+    DVD_PGC_LOOP = "dvd_pgc_loop";
+    /// A DVD title of several program chains has angles.
+    DVD_PGC_CHAIN_ANGLES = "dvd_pgc_chain_angles";
+    /// The program chains of one DVD title differ in their streams or their
+    /// subtitle palette.
+    DVD_PGC_STREAMS_DIFFER = "dvd_pgc_streams_differ";
     /// A DVD program chain is interactive.
     DVD_INTERACTIVE_PGC = "dvd_interactive_pgc";
     /// A DVD program chain carries navigation commands.

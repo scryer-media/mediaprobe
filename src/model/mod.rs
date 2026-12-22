@@ -38,10 +38,15 @@ use serde::{Deserialize, Serialize};
 pub mod caption;
 mod codec;
 pub mod formats;
+mod menu;
 mod picture;
 pub mod warning;
 
 pub use codec::Codec;
+pub use menu::{
+    DiscMenu, DiscMenuStatus, MenuBackground, MenuButton, MenuColours, MenuHighlight, MenuImage,
+    MenuPage, MenuProgramChain, MenuRect, MenuSubpicture, MenuTarget, MenuTargetKind,
+};
 pub use picture::{ChromaLocation, ChromaSubsampling, HdrFormat, ParseLabelError};
 
 /// The version of the analysis rules that produced a record. Bumped whenever
@@ -903,6 +908,40 @@ pub struct DiscSegment {
     /// On Blu-ray it is the play item's system time clock id, which names a
     /// clock sequence in the clip information.
     pub sequence_id: Option<u8>,
+    /// Where a DVD cell lies in its title set and how it joins the cell
+    /// before it; `None` for other disc formats.
+    pub dvd_cell: Option<DvdCell>,
+}
+
+/// A DVD cell's place in its title set's title video files (`VTS_nn_1.VOB`
+/// onward, taken as one and counted in 2048-byte sectors), and its
+/// presentation times.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DvdCell {
+    /// The cell's first sector.
+    pub first_sector: u32,
+    /// The cell's last sector.
+    pub last_sector: u32,
+    /// The first sector of the cell's last video object unit: its
+    /// navigation pack.
+    pub last_unit_sector: u32,
+    /// The video object the program chain's cell position table names; 0
+    /// when it has none.
+    pub vob_id: u16,
+    /// The cell number in that video object; 0 when the table has none.
+    pub cell_id: u8,
+    /// The cell plays on from the cell before it without a pause.
+    pub seamless: bool,
+    /// The cell's timestamps do not continue those of the cell before it.
+    pub stc_discontinuity: bool,
+    /// The presentation start of the cell's first video object unit and
+    /// the end of its last, on the 90 kHz clock, as their navigation packs
+    /// state them. `None` when the packs were not read (a title not
+    /// inspected) or do not name the sectors they are in.
+    pub start_90k: Option<u32>,
+    /// See [`Self::start_90k`].
+    pub end_90k: Option<u32>,
 }
 
 /// One stream a Blu-ray playlist offers for a play item.
@@ -1136,8 +1175,36 @@ pub struct DiscTitle {
     pub chapters: Vec<Chapter>,
     /// The title's streams.
     pub streams: Vec<StreamDetail>,
+    /// A DVD title's subpicture palette: the 16 colours its program chains
+    /// declare, each `0x00YYCrCb`; empty for other disc formats.
+    pub subpicture_palette: Vec<u32>,
     /// The report for inspecting this title.
     pub report: ProbeReport,
+    /// A title made from one play item of a Blu-ray playlist rather than
+    /// read from a playlist of its own; `None` for every title the disc
+    /// lists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part_of: Option<DiscTitlePart>,
+}
+
+/// Where a title made from one play item of a Blu-ray playlist comes from.
+///
+/// Such a title is listed when a playlist plays two or more items and the
+/// item is a single clip range the playlist plays once, at one angle, that
+/// no playlist of its own plays alone. Its id is the playlist's id, a dot
+/// and the item's number from 1, as in `00001.2`: no playlist's id holds a
+/// dot. It plays the item's clip range with the item's stream table and
+/// join, the chapters whose marks lie in the item, starting from zero, and
+/// those of the playlist's subpaths it can be said to play: one that plays
+/// the same single clip throughout, or the item's own clip of one that
+/// plays a clip per item.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscTitlePart {
+    /// The playlist's title id.
+    pub title_id: String,
+    /// The play item, from 0.
+    pub item: u32,
 }
 
 /// A saved mapping from a disc title to the episodes it holds.

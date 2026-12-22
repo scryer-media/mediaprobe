@@ -204,16 +204,15 @@ pub(crate) struct Extent {
     pub length: u64,
 }
 
-pub(crate) struct ExtentSource<'a> {
-    source: &'a mut dyn MediaSource,
+/// Validated logical-to-physical offsets that can share one device reader.
+pub(crate) struct ExtentMap {
     extents: Vec<Extent>,
     starts: Vec<u64>,
     length: u64,
-    position: u64,
 }
 
-impl<'a> ExtentSource<'a> {
-    pub(crate) fn new(source: &'a mut dyn MediaSource, extents: Vec<Extent>) -> io::Result<Self> {
+impl ExtentMap {
+    pub(crate) fn new(source_len: u64, extents: Vec<Extent>) -> io::Result<Self> {
         if extents.len() > 65_536 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -227,7 +226,7 @@ impl<'a> ExtentSource<'a> {
                 || extent
                     .offset
                     .checked_add(extent.length)
-                    .is_none_or(|end| end > source.len())
+                    .is_none_or(|end| end > source_len)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -240,10 +239,45 @@ impl<'a> ExtentSource<'a> {
             })?;
         }
         Ok(Self {
-            source,
             extents,
             starts,
             length,
+        })
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.length
+    }
+
+    pub(crate) fn read_at<R: Read + Seek + ?Sized>(
+        &self,
+        source: &mut R,
+        position: u64,
+        bytes: &mut [u8],
+    ) -> io::Result<usize> {
+        if position >= self.length || bytes.is_empty() {
+            return Ok(0);
+        }
+        let index = self.starts.partition_point(|start| *start <= position) - 1;
+        let extent = self.extents[index];
+        let within = position - self.starts[index];
+        let count = (extent.length - within).min(bytes.len() as u64) as usize;
+        source.seek(SeekFrom::Start(extent.offset + within))?;
+        source.read(&mut bytes[..count])
+    }
+}
+
+pub(crate) struct ExtentSource<'a> {
+    source: &'a mut dyn MediaSource,
+    map: ExtentMap,
+    position: u64,
+}
+
+impl<'a> ExtentSource<'a> {
+    pub(crate) fn new(source: &'a mut dyn MediaSource, extents: Vec<Extent>) -> io::Result<Self> {
+        Ok(Self {
+            map: ExtentMap::new(source.len(), extents)?,
+            source,
             position: 0,
         })
     }
@@ -251,15 +285,7 @@ impl<'a> ExtentSource<'a> {
 
 impl Read for ExtentSource<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        if self.position >= self.length || bytes.is_empty() {
-            return Ok(0);
-        }
-        let index = self.starts.partition_point(|start| *start <= self.position) - 1;
-        let extent = self.extents[index];
-        let within = self.position - self.starts[index];
-        let count = (extent.length - within).min(bytes.len() as u64) as usize;
-        self.source.seek(SeekFrom::Start(extent.offset + within))?;
-        let read = self.source.read(&mut bytes[..count])?;
+        let read = self.map.read_at(self.source, self.position, bytes)?;
         self.position += read as u64;
         Ok(read)
     }
@@ -269,7 +295,7 @@ impl Seek for ExtentSource<'_> {
         let next = match offset {
             SeekFrom::Start(n) => i128::from(n),
             SeekFrom::Current(n) => i128::from(self.position) + i128::from(n),
-            SeekFrom::End(n) => i128::from(self.length) + i128::from(n),
+            SeekFrom::End(n) => i128::from(self.map.len()) + i128::from(n),
         };
         self.position = u64::try_from(next).map_err(|_| {
             io::Error::new(
@@ -282,7 +308,7 @@ impl Seek for ExtentSource<'_> {
 }
 impl MediaSource for ExtentSource<'_> {
     fn len(&self) -> u64 {
-        self.length
+        self.map.len()
     }
     fn read_allowance(&self) -> u64 {
         self.source.read_allowance()

@@ -111,9 +111,23 @@ pub fn dolby_vision(data: &[u8]) {
     run(&inputs::dolby_vision(data));
 }
 
-/// Disc images: the reader only takes a path, so the input goes to a
-/// per-process scratch file first.
+/// Disc images through a seekable reader and the path-based probe.
 pub fn disc(data: &[u8]) {
+    let mut counting = Counting::new(Cursor::new(data));
+    let seed = data
+        .first_chunk::<8>()
+        .copied()
+        .map(u64::from_le_bytes)
+        .unwrap_or_default();
+    let length = match seed & 3 {
+        0 => 0,
+        1 => data.len() as u64,
+        _ => seed,
+    };
+    let (bytes, operations) = shim::read_disc(&mut counting, length, seed);
+    assert!(counting.bytes <= 256 * 1024 * 1024 + bytes);
+    assert!(counting.operations <= 262_144 + ENTRY_OPERATIONS + operations);
+
     thread_local! {
         static PATH: std::path::PathBuf = std::env::temp_dir()
             .join(format!("mediaprobe-fuzz-{}.iso", std::process::id()));
@@ -155,27 +169,192 @@ const FOLDER_PATHS: [&str; 16] = [
     "video_ts/vts_02_1.vob",
 ];
 
-/// Disc folders. The input is a run of records: one byte that picks a path
-/// (its high bits make the listing declare a length the file does not have),
-/// a little-endian `u16` length, and that many bytes of content.
-pub fn disc_folder(data: &[u8]) {
+/// The files of a fuzzed disc folder. The input is a run of records: one
+/// byte that picks a path (its high bits make the listing declare a length
+/// the file does not have), a little-endian `u16` length, and that many
+/// bytes of content, which `content` turns into the file's bytes.
+fn folder_files(data: &[u8], content: impl Fn(u8, &[u8]) -> Vec<u8>) -> Vec<shim::FolderFile> {
+    folder_files_in(&FOLDER_PATHS, data, content)
+}
+
+/// As [`folder_files`], with the paths a pick byte's low four bits choose
+/// from.
+fn folder_files_in(
+    paths: &[&str; 16],
+    data: &[u8],
+    content: impl Fn(u8, &[u8]) -> Vec<u8>,
+) -> Vec<shim::FolderFile> {
     let mut files = Vec::<shim::FolderFile>::new();
     let mut rest = data;
     while let [pick, low, high, tail @ ..] = rest {
         let length = usize::from(u16::from_le_bytes([*low, *high])).min(tail.len());
-        let (content, tail) = tail.split_at(length);
+        let (record, tail) = tail.split_at(length);
         rest = tail;
-        let path = FOLDER_PATHS[usize::from(pick & 0x0f)];
+        let path = paths[usize::from(pick & 0x0f)];
         if files.iter().any(|(existing, _, _)| existing == path) {
             continue;
         }
+        let bytes = content(*pick, record);
         let declared = match pick >> 6 {
-            0 | 1 => length as u64,
-            2 => length as u64 + 2048 * u64::from(pick & 0x30),
+            0 | 1 => bytes.len() as u64,
+            2 => bytes.len() as u64 + 2048 * u64::from(pick & 0x30),
             _ => u64::MAX >> (pick & 0x30),
         };
-        files.push((path.to_string(), declared, content.to_vec()));
+        files.push((path.to_string(), declared, bytes));
     }
+    files
+}
+
+/// Graphics segments, each a type, a big-endian `u16` length and that many
+/// bytes, carried one to a PES packet on the first interactive graphics
+/// packet id, in 192-byte transport packets.
+pub fn graphics_clip(segments: &[u8]) -> Vec<u8> {
+    let mut clip = Vec::new();
+    let mut continuity = 0u8;
+    let mut packet = |start: bool, payload: &[u8]| {
+        let mut bytes = [0xffu8; 192];
+        bytes[..4].fill(0);
+        bytes[4..7].copy_from_slice(&[0x47, u8::from(start) << 6 | 0x14, 0x00]);
+        let stuffing = 184 - payload.len();
+        bytes[7] = if stuffing == 0 { 0x10 } else { 0x30 } | continuity;
+        if stuffing > 0 {
+            bytes[8] = (stuffing - 1) as u8;
+            if stuffing > 1 {
+                bytes[9] = 0;
+            }
+        }
+        bytes[8 + stuffing..].copy_from_slice(payload);
+        clip.extend_from_slice(&bytes);
+        continuity = (continuity + 1) & 0x0f;
+    };
+    // The layout is detected from the first packets: start with null ones.
+    for _ in 0..8 {
+        packet(false, &[]);
+    }
+    let mut rest = segments;
+    while let [_, high, low, ..] = rest {
+        let length = (3 + usize::from(u16::from_be_bytes([*high, *low]))).min(rest.len());
+        let (segment, tail) = rest.split_at(length);
+        rest = tail;
+        let mut pes = vec![0, 0, 1, 0xbd];
+        pes.extend_from_slice(&((8 + segment.len()) as u16).to_be_bytes());
+        pes.extend_from_slice(&[0x80, 0x80, 5, 0x21, 0x00, 0x01, 0x00, 0x01]);
+        pes.extend_from_slice(segment);
+        for (index, chunk) in pes.chunks(184).enumerate() {
+            packet(index == 0, chunk);
+        }
+    }
+    clip
+}
+
+/// Blu-ray menus, through the folder API. The input is a disc folder as
+/// [`disc_folder`] takes it; a clip whose pick byte has its top bits `01`
+/// holds graphics segments, carried in a transport stream for it.
+pub fn disc_menu(data: &[u8]) {
+    let files = folder_files(data, |pick, content| {
+        if pick >> 6 == 1 && (7..=9).contains(&(pick & 0x0f)) {
+            graphics_clip(content)
+        } else {
+            content.to_vec()
+        }
+    });
+    let (menu, taken) = shim::read_menu(&files);
+    // The menu bounds: 512 MiB read, 256 pages, 512 buttons a page, 4096 by
+    // 4096 pixels an image and 64 MiB of images.
+    assert!(taken <= 512 * 1024 * 1024, "menu read {taken} bytes");
+    assert!(menu.pages.len() <= 256, "{} pages", menu.pages.len());
+    let mut held = 0usize;
+    for page in &menu.pages {
+        assert!(page.buttons.len() <= 512, "{} buttons", page.buttons.len());
+        for button in &page.buttons {
+            for image in button.image.iter().chain(&button.selected_image) {
+                assert!(image.width <= 4096 && image.height <= 4096);
+                assert_eq!(
+                    image.pixels.len(),
+                    usize::from(image.width) * usize::from(image.height)
+                );
+                assert_eq!(image.palette.len(), 1024);
+                held += image.pixels.len() + image.palette.len();
+            }
+        }
+    }
+    assert!(held <= 64 * 1024 * 1024, "menu held {held} bytes of images");
+}
+
+const DVD_MENU_PATHS: [&str; 16] = [
+    "VIDEO_TS/VIDEO_TS.IFO",
+    "VIDEO_TS/VIDEO_TS.VOB",
+    "VIDEO_TS/VTS_01_0.IFO",
+    "VIDEO_TS/VTS_01_0.VOB",
+    "VIDEO_TS/VTS_02_0.IFO",
+    "video_ts/vts_02_0.vob",
+    "VIDEO_TS/VTS_03_0.IFO",
+    "VIDEO_TS/VTS_03_0.VOB",
+    "VIDEO_TS/VTS_01_1.VOB",
+    "VIDEO_TS/VTS_02_1.VOB",
+    "VIDEO_TS/VTS_04_0.IFO",
+    "VIDEO_TS/VTS_04_0.VOB",
+    "BDMV/index.bdmv",
+    "VIDEO_TS/VTS_05_0.IFO",
+    "VIDEO_TS/VTS_05_0.VOB",
+    "VIDEO_TS/VIDEO_TS.BUP",
+];
+
+/// Packs of one sector each: every record of `content` is a stream id and
+/// up to one sector's packet, after an MPEG-2 pack header.
+pub fn dvd_packs(content: &[u8]) -> Vec<u8> {
+    let mut vob = Vec::new();
+    for record in content.chunks(2028) {
+        let [id, packet @ ..] = record else { continue };
+        let mut sector = vec![0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 1, 0x89, 0xc3, 0xf8];
+        sector.extend([0, 0, 1, *id]);
+        sector.extend((packet.len() as u16).to_be_bytes());
+        sector.extend(packet);
+        sector.resize(2048, 0xff);
+        vob.extend(sector);
+    }
+    vob
+}
+
+/// DVD menus, through the folder API. A menu VOB whose pick byte has its
+/// top bits `01` is carried in packs built by [`dvd_packs`].
+pub fn dvd_menu(data: &[u8]) {
+    let files = folder_files_in(&DVD_MENU_PATHS, data, |pick, content| {
+        if pick >> 6 == 1 && DVD_MENU_PATHS[usize::from(pick & 0x0f)].ends_with("_0.VOB") {
+            dvd_packs(content)
+        } else {
+            content.to_vec()
+        }
+    });
+    let (menu, taken) = shim::read_menu(&files);
+    // The menu bounds: 512 MiB read, 256 pages, 36 buttons a page, and
+    // 64 MiB of subpictures held.
+    assert!(taken <= 512 * 1024 * 1024, "menu read {taken} bytes");
+    assert!(menu.pages.len() <= 256, "{} pages", menu.pages.len());
+    let mut held = 0usize;
+    for page in menu
+        .pages
+        .iter()
+        .filter(|page| page.program_chain.is_some())
+    {
+        assert!(page.buttons.len() <= 36, "{} buttons", page.buttons.len());
+        assert!(page.buttons.iter().all(|button| button.targets.len() <= 1));
+        if let Some(subpicture) = &page.subpicture {
+            assert_eq!(subpicture.palette.len(), 48);
+            let size = usize::from(u16::from_be_bytes([subpicture.data[0], subpicture.data[1]]));
+            assert_eq!(subpicture.data.len(), size);
+            held += size;
+        }
+    }
+    assert!(
+        held <= 64 * 1024 * 1024,
+        "menu held {held} bytes of subpictures"
+    );
+}
+
+/// Disc folders, as [`folder_files`] builds them.
+pub fn disc_folder(data: &[u8]) {
+    let files = folder_files(data, |_, content| content.to_vec());
     let (analysis, taken) = shim::analyze_folder(&files);
     // The disc budgets: 128 MiB across navigation and the selected title.
     assert!(taken <= 128 * 1024 * 1024, "disc folder read {taken} bytes");

@@ -88,6 +88,9 @@
 //! - `probe` (default): the parser and the entry points above, with their
 //!   dependencies. Without it the crate holds only the data types, which
 //!   depend on serde alone, for code that stores or displays results.
+//! - `disc-reader`: [`DiscReader`] alone, for code that copies files off a
+//!   disc or device and parses nothing. It adds no dependency. `probe`
+//!   includes it.
 //! - `fuzzing`: internals for the fuzz harness. Not for applications; it
 //!   carries no stability promise.
 
@@ -120,17 +123,29 @@ mod detect;
 pub mod diagnostics;
 #[cfg(feature = "probe")]
 mod disc;
+/// Without the parser, only the reader and the filesystem inventory it
+/// builds on.
+#[cfg(all(feature = "disc-reader", not(feature = "probe")))]
+#[allow(dead_code)]
+mod disc {
+    mod image;
+    mod reader;
+    pub use reader::DiscReader;
+}
 #[cfg(feature = "probe")]
 mod packets;
 #[cfg(feature = "probe")]
 mod raw;
 #[cfg(feature = "probe")]
 mod scan;
-#[cfg(feature = "probe")]
+#[cfg(feature = "disc-reader")]
+#[cfg_attr(not(feature = "probe"), allow(dead_code))]
 mod source;
 #[cfg(feature = "probe")]
 mod tags;
 
+#[cfg(feature = "disc-reader")]
+pub use disc::DiscReader;
 #[cfg(feature = "probe")]
 pub use disc::{DiscFolder, DiscFolderEntry};
 pub use model::*;
@@ -475,6 +490,44 @@ pub fn probe_disc(
     options: &ProbeOptions,
 ) -> Result<AnalysisDetails, ProbeError> {
     disc::analyze(path.as_ref(), selection, options)
+}
+
+/// Reads the HDMV menu of a Blu-ray disc, or the menus of a DVD, stored as
+/// a folder of files, read through `folder`: its pages, each button's place
+/// and images, and what each button's commands lead to.
+///
+/// The menu's graphics come from the clips that the playlists of the top
+/// menu and first play present, their subpaths' clips included; the first
+/// complete display set found is the menu. The commands are followed, never
+/// run: a value a button sets in a register is carried into the movie
+/// objects it jumps to, and a target that depends on any other value is
+/// marked [`computed`](MenuTarget::computed).
+///
+/// A DVD's pages are its menu program chains whose first cell shows
+/// buttons, from the first language unit of the video manager and of each
+/// title set ([`read_disc_menu_in`] picks another). A button carries its rectangle, its highlight colours and the
+/// target of its command, and the page the subpicture it is drawn from
+/// (8 MiB of each cell read, 36 buttons a page). A jump or link to a title,
+/// chapter or menu is resolved; one taken only after a comparison or a
+/// register setting is marked computed.
+///
+/// A disc whose index runs a Java object reports [`DiscMenuStatus::Java`].
+/// Malformed or encrypted input, or input past the reader's bounds (512 MiB
+/// read, 256 pages, 512 buttons a page, 4096 by 4096 pixels an image, 64 MiB
+/// held for one menu), reports [`DiscMenuStatus::Unreadable`].
+#[cfg(feature = "probe")]
+pub fn read_disc_menu(folder: &mut dyn DiscFolder) -> DiscMenu {
+    disc::read_menu(folder, None)
+}
+
+/// [`read_disc_menu`], with a DVD's pages taken from the language unit of
+/// `language`, a two-letter ISO 639-1 code compared without case, in each
+/// domain that has one, and from the first unit in a domain that does not,
+/// as a player set to that menu language shows them. A Blu-ray's menu does
+/// not depend on it.
+#[cfg(feature = "probe")]
+pub fn read_disc_menu_in(folder: &mut dyn DiscFolder, language: &str) -> DiscMenu {
+    disc::read_menu(folder, Some(language))
 }
 
 /// Probes a disc stored as a folder of files (a `BDMV` or `VIDEO_TS` tree),

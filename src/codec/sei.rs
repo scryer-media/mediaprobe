@@ -367,7 +367,15 @@ fn annex_b_units(
         }
         cursor = at + 3;
         start = Some(cursor);
-        count += 1;
+        // An MPEG-1 or MPEG-2 picture is a slice per row of macroblocks:
+        // slices carry no metadata and do not spend the unit budget.
+        let slice = matches!(
+            track.codec_name,
+            Some(Codec::Mpeg1Video | Codec::Mpeg2Video)
+        ) && data
+            .get(cursor)
+            .is_some_and(|code| (0x01..=0xaf).contains(code));
+        count += usize::from(!slice);
         if count >= 256 {
             incomplete(track, report, true);
             return;
@@ -405,6 +413,28 @@ mod tests {
             zeros = if byte == 0 { zeros + 1 } else { 0 };
         }
         nal
+    }
+
+    #[test]
+    fn mpeg_video_slices_do_not_spend_the_unit_budget() {
+        // Pictures of 30 slices each: ten of them are 310 units, of which
+        // only 10 are not slices.
+        let mut data = Vec::new();
+        for _ in 0..10 {
+            data.extend([0, 0, 1, 0, 0, 0x0f, 0xff, 0xf8]);
+            for row in 1..=30_u8 {
+                data.extend([0, 0, 1, row, 0x55, 0x55]);
+            }
+        }
+        for (codec, incomplete) in [("mpeg2video", false), ("h264", true)] {
+            let mut track = RawTrack {
+                codec_name: Some(codec.into()),
+                ..Default::default()
+            };
+            let mut report = ProbeReport::default();
+            annex_b(&data, &mut track, &mut report, &mut Vec::new());
+            assert_eq!(report.budget_exhausted, incomplete, "{codec}");
+        }
     }
 
     #[test]

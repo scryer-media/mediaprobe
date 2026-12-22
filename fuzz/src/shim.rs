@@ -33,11 +33,37 @@ pub fn analyze<R: Read + Seek>(
         .map_err(|e| e.to_string())
 }
 
-/// Probe a file through the path API (the only way into the disc reader).
+/// Probe a file through the path API.
 pub fn analyze_path(path: &Path) -> Result<Value, String> {
     probe_path(path, &options(ProbeDepth::Full))
         .map(to_json)
         .map_err(|e| e.to_string())
+}
+
+/// Exercise the seekable reader and return the amount of payload requested
+/// in addition to the work of opening the inventory.
+pub fn read_disc<R: Read + Seek>(reader: R, length: u64, offset: u64) -> (u64, u64) {
+    let Ok(mut disc) = mediaprobe::DiscReader::open(reader, length) else {
+        return (0, 0);
+    };
+    let files: Vec<_> = disc
+        .files()
+        .take(8)
+        .map(|(path, len)| (path.to_owned(), len))
+        .collect();
+    let mut bytes = [0; 64];
+    let mut calls = 0;
+    for (path, len) in files {
+        for at in [0, len.saturating_sub(1), len, u64::MAX, offset] {
+            calls += 1;
+            if let Ok(n) = disc.read_at(&path, at, &mut bytes) {
+                assert!(n <= bytes.len());
+                assert!(n as u64 <= len.saturating_sub(at));
+                assert_eq!(n == 0, at >= len);
+            }
+        }
+    }
+    (calls * bytes.len() as u64, calls * 2)
 }
 
 /// One file of a fuzzed disc folder: its path, the length its listing
@@ -108,6 +134,17 @@ pub fn analyze_folder(files: &[FolderFile]) -> (Value, u64) {
     let details =
         mediaprobe::probe_disc_folder(&mut folder, Default::default(), &options(ProbeDepth::Full));
     (to_json(details), folder.bytes_read)
+}
+
+/// Read the HDMV menu of a disc folder made of `files`: the menu and the
+/// bytes the reader took from the folder, counted outside the parser.
+pub fn read_menu(files: &[FolderFile]) -> (mediaprobe::DiscMenu, u64) {
+    let mut folder = Folder {
+        files,
+        bytes_read: 0,
+    };
+    let menu = mediaprobe::read_disc_menu(&mut folder);
+    (menu, folder.bytes_read)
 }
 
 /// The structural diagnosis, which samples payloads the probe skips.

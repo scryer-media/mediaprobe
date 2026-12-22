@@ -1,6 +1,6 @@
 [package]
 name = "mediaprobe"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 rust-version = "1.97.1"
 authors = ["NZB Man"]
@@ -32,9 +32,13 @@ thiserror = { version = "2.0.21", optional = true }
 default = ["probe"]
 # The parser and the probe entry points.
 probe = [
+    "disc-reader",
     "dep:isolang", "dep:mp4parse", "dep:ogg", "dep:riff",
     "dep:serde_json", "dep:thiserror",
 ]
+# `DiscReader` alone: the ISO 9660 and UDF inventory and reads of listed
+# files, with no parser and no dependency beyond the data types'.
+disc-reader = []
 # Not for applications: exposes `mediaprobe::__fuzzing`, the internals the
 # fuzz harness drives (the scanner differential). Its contents carry no
 # stability promise.

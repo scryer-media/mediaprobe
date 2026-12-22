@@ -3,6 +3,40 @@
 All notable changes to this project are documented in this file. Each heading
 is a released version.
 
+## 0.4.2 - 2026-12-18
+
+- `DiscReader` lists and reads the files of an ISO 9660 or UDF disc image or
+  device through one seekable reader. It builds the inventory once,
+  `files` yields each path with its length, `read_at` reads a file's bytes
+  on request, and `volume_label` gives the volume's label. Give `open` the
+  medium's capacity, since a device's file length can be zero; zero asks the
+  reader for its length. The inventory is bounded to 256 MiB of metadata
+  and 262,144 reads and seeks (`io::ErrorKind::FileTooLarge`).
+- New feature `disc-reader` builds `DiscReader` alone, without the parser
+  and with no added dependency. `probe` includes it.
+- `read_disc_menu` reads the HDMV menu of a Blu-ray folder as a `DiscMenu`:
+  its pages, each button's place, its normal and selected images (palette
+  and decoded index bytes), and the `MenuTarget`s its commands lead to.
+  Commands are followed through the movie objects, not run; a register a
+  button sets is carried into the objects it jumps to, and a target that
+  depends on any other value is marked `computed`. A disc whose index runs
+  a Java object reports `java`, one without a menu `none`, and malformed,
+  encrypted or oversized input `unreadable`. A read is bounded to 512 MiB,
+  256 pages, 512 buttons a page, 4096 by 4096 pixels an image and 64 MiB
+  held for one menu. Available with `probe`.
+- `read_disc_menu` and `read_disc_menu_in` read a DVD's menus too: each menu
+  program chain whose first cell shows a highlight is a page, with its
+  buttons' places, highlight colours and the `MenuTarget`s their commands
+  lead to, the first complete subpicture unit and the chain's palette, and
+  the language unit of the caller's menu language when a domain has one. A
+  link to a chain without cells leads where its pre-commands lead. The
+  64 MiB a menu may hold covers a DVD's chains as well, and the buttons of
+  one menu take at most 1,048,576 command steps between them.
+- DVD titles are no longer held for commands that leave their cells as
+  authored; DVD program streams are read past navigation packets, sampled
+  from a title's first cell, and report cell sectors and the subpicture
+  palette.
+
 ## 0.4.1 - 2026-12-18
 
 - `packets` reads the sample index of an MP4 or QuickTime file and yields

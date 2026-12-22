@@ -243,6 +243,34 @@ pub(crate) fn pes_payload(packet: &[u8]) -> Option<PesPayload<'_>> {
     })
 }
 
+/// Where scanning resumes past the start code at `pos` when it opens no
+/// media packet (`0xbd`, `0xc0..=0xef`): past a whole pack header, past a
+/// whole system header, padding, navigation or other packet by its length,
+/// and past the start code alone otherwise. The bytes a header or packet
+/// holds are never read as start codes: a DVD navigation packet's data can
+/// look like one.
+pub(crate) fn skip_non_media(bytes: &[u8], pos: usize) -> Option<usize> {
+    let stream_id = *bytes.get(pos + 3)?;
+    if matches!(stream_id, 0xbd | 0xc0..=0xef) {
+        return None;
+    }
+    let next = match stream_id {
+        // An MPEG-2 pack header is 14 bytes and its stuffing; MPEG-1's is 12.
+        0xba => match bytes.get(pos + 4) {
+            Some(marker) if marker & 0xc0 == 0x40 => bytes
+                .get(pos + 13)
+                .map_or(pos + 4, |stuffing| pos + 14 + usize::from(stuffing & 7)),
+            Some(marker) if marker & 0xf0 == 0x20 => pos + 12,
+            _ => pos + 4,
+        },
+        0xbb..=0xff => bytes.get(pos + 4..pos + 6).map_or(pos + 4, |size| {
+            pos + 6 + usize::from(u16::from_be_bytes([size[0], size[1]]))
+        }),
+        _ => pos + 4,
+    };
+    Some(next.min(bytes.len()))
+}
+
 fn scan_pes(bytes: &[u8], streams: &mut BTreeMap<u16, PesStream>, collect: bool) {
     let mut pos = 0;
     while let Some(found) = crate::scan::find_start_code_prefix(bytes, pos) {
@@ -251,8 +279,8 @@ fn scan_pes(bytes: &[u8], streams: &mut BTreeMap<u16, PesStream>, collect: bool)
             break;
         }
         let stream_id = bytes[pos + 3];
-        if !matches!(stream_id, 0xbd | 0xc0..=0xef) {
-            pos += 4;
+        if let Some(next) = skip_non_media(bytes, pos) {
+            pos = next;
             continue;
         }
         let size = usize::from(u16::from_be_bytes([bytes[pos + 4], bytes[pos + 5]]));

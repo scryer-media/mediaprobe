@@ -4,7 +4,7 @@ use std::io::Cursor;
 use super::*;
 
 #[path = "../../tests/support/disc_image.rs"]
-mod authored_image;
+pub(super) mod authored_image;
 use authored_image::{both32, iso, mpls};
 
 /// Codec, language, default flag and commentary role of each audio stream in
@@ -576,6 +576,7 @@ fn dvd_navigation() -> (Vec<u8>, Vec<u8>) {
         cell[6] = (index + 1) as u8;
         cell[7] = 0x40;
         be32(cell, 8, index as u32);
+        be32(cell, 16, index as u32);
         be32(cell, 20, index as u32);
     }
     (vmg, vts)
@@ -605,9 +606,147 @@ fn dvd_cell_payload() -> Vec<u8> {
     bytes
 }
 
+/// A cell whose pack carries a system header and a navigation packet whose
+/// data looks like scrambled media packets, before its video.
+fn dvd_cell_with_navigation_packet() -> Vec<u8> {
+    let cell = dvd_cell_payload();
+    let mut bytes = cell[..14].to_vec();
+    // System header: its rate bound and stream entries.
+    bytes.extend([0, 0, 1, 0xbb, 0, 6, 0x80, 0, 1, 4, 0xe1, 0xff]);
+    let data = [
+        0, 0, 1, 0xe0, 0, 8, 0xb0, 0, 0, 1, 2, 3, 4, 5, // a scrambled-looking video packet
+        0, 0, 1, 0xbd, 0, 4, 0xb4, 0x80, 0, 0, // and private stream 1
+    ];
+    bytes.extend([0, 0, 1, 0xbf]);
+    bytes.extend((data.len() as u16).to_be_bytes());
+    bytes.extend(data);
+    bytes.extend(&cell[14..]);
+    bytes.truncate(2048);
+    bytes
+}
+
+#[test]
+fn dvd_navigation_packet_data_is_not_read_as_media_packets() {
+    let (vmg, vts) = dvd_navigation();
+    let cell = dvd_cell_with_navigation_packet();
+    let bytes = iso(&[
+        ("VIDEO_TS/VIDEO_TS.IFO", vmg.clone()),
+        ("VIDEO_TS/VTS_01_0.IFO", vts.clone()),
+        ("VIDEO_TS/VTS_01_1.VOB", cell.repeat(3)),
+    ]);
+    let analysis = inspect(
+        &mut Cursor::new(bytes),
+        Default::default(),
+        ProbeDepth::Full,
+    )
+    .unwrap();
+    assert_eq!(
+        analysis.report.status,
+        ProbeStatus::Complete,
+        "{:?}",
+        analysis.report
+    );
+    assert_eq!(
+        crate::test_facts::video_codec(&analysis),
+        Some("mpeg2video")
+    );
+    assert_eq!(
+        crate::test_facts::video_size(&analysis),
+        (Some(720), Some(480))
+    );
+
+    // A media packet that is scrambled still marks the title encrypted.
+    let mut scrambled = cell.clone();
+    let video = scrambled
+        .windows(4)
+        .rposition(|bytes| bytes == [0, 0, 1, 0xe0])
+        .unwrap();
+    scrambled[video + 6] |= 0x10;
+    let bytes = iso(&[
+        ("VIDEO_TS/VIDEO_TS.IFO", vmg),
+        ("VIDEO_TS/VTS_01_0.IFO", vts),
+        ("VIDEO_TS/VTS_01_1.VOB", scrambled.repeat(3)),
+    ]);
+    let analysis = inspect(
+        &mut Cursor::new(bytes),
+        Default::default(),
+        ProbeDepth::Full,
+    )
+    .unwrap();
+    assert_eq!(
+        analysis.disc.unwrap().titles[0].report.status,
+        ProbeStatus::Encrypted
+    );
+}
+
+#[test]
+fn a_dvd_title_is_sampled_from_its_first_cell() {
+    let (vmg, vts) = dvd_navigation();
+    // The title plays sectors 1 and 2; only the first holds media packets.
+    let vob = [dvd_cell_payload(), dvd_cell_payload(), vec![0xff; 2048]].concat();
+    let bytes = iso(&[
+        ("VIDEO_TS/VIDEO_TS.IFO", vmg),
+        ("VIDEO_TS/VTS_01_0.IFO", vts),
+        ("VIDEO_TS/VTS_01_1.VOB", vob),
+    ]);
+    let analysis = inspect(
+        &mut Cursor::new(bytes),
+        Default::default(),
+        ProbeDepth::Full,
+    )
+    .unwrap();
+    assert_eq!(
+        analysis.report.status,
+        ProbeStatus::Complete,
+        "{:?}",
+        analysis.report
+    );
+    assert_eq!(analysis.duration_seconds.map(f64::round), Some(5.0));
+    assert_eq!(analysis.disc.unwrap().titles[0].segments.len(), 2);
+}
+
+#[test]
+fn an_ntsc_dvd_title_is_timed_at_30000_over_1001_frames_a_second() {
+    // The cells' BCD times count NTSC frames at a nominal 30 a second:
+    // two and three seconds of that clock are 2.002 s and 3.003 s.
+    let (vmg, mut vts) = dvd_navigation();
+    for index in 0..3 {
+        vts[4112 + 240 + index * 24 + 7] = 0xc0;
+    }
+    let bytes = iso(&[
+        ("VIDEO_TS/VIDEO_TS.IFO", vmg),
+        ("VIDEO_TS/VTS_01_0.IFO", vts),
+        ("VIDEO_TS/VTS_01_1.VOB", dvd_cell_payload().repeat(3)),
+    ]);
+    let analysis = inspect(
+        &mut Cursor::new(bytes),
+        Default::default(),
+        ProbeDepth::Full,
+    )
+    .unwrap();
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    assert!(close(analysis.duration_seconds.unwrap(), 5.005));
+    let title = &analysis.disc.unwrap().titles[0];
+    assert!(close(title.duration_seconds.unwrap(), 5.005));
+    let starts: Vec<f64> = title
+        .chapters
+        .iter()
+        .map(|chapter| chapter.start_seconds)
+        .collect();
+    assert_eq!(starts.len(), 2);
+    assert!(
+        close(starts[0], 0.0) && close(starts[1], 2.002),
+        "{starts:?}"
+    );
+    assert!(close(title.chapters[1].end_seconds.unwrap(), 5.005));
+}
+
 #[test]
 fn intact_dvd_uses_title_program_range_chapters_and_ifo_roles() {
-    let (vmg, vts) = dvd_navigation();
+    let (vmg, mut vts) = dvd_navigation();
+    for (index, colour) in [0x0010_8080_u32, 0x00eb_8080].into_iter().enumerate() {
+        be32(&mut vts, 4112 + 0xa4 + index * 4, colour);
+    }
     let bytes = iso(&[
         ("VIDEO_TS/VIDEO_TS.IFO", vmg),
         ("VIDEO_TS/VTS_01_0.IFO", vts),
@@ -633,6 +772,20 @@ fn intact_dvd_uses_title_program_range_chapters_and_ifo_roles() {
     let title = &disc.titles[0];
     assert_eq!(disc.disc_type, "dvd");
     assert_eq!(title.segments.len(), 2);
+    let cells: Vec<_> = title
+        .segments
+        .iter()
+        .map(|segment| segment.dvd_cell.unwrap())
+        .collect();
+    assert_eq!(
+        cells
+            .iter()
+            .map(|cell| (cell.first_sector, cell.last_sector, cell.last_unit_sector))
+            .collect::<Vec<_>>(),
+        [(1, 1, 1), (2, 2, 2)]
+    );
+    assert_eq!(title.subpicture_palette.len(), 16);
+    assert_eq!(title.subpicture_palette[..3], [0x0010_8080, 0x00eb_8080, 0]);
     assert_eq!(
         title
             .chapters
@@ -692,29 +845,225 @@ fn dvd_commands(vts: &mut [u8], pre: u16, post: u16, cell: u16, command: [u8; 8]
     vts[at + 8..at + 16].copy_from_slice(&command);
 }
 
+/// The chain's command table with these pre, post and cell commands.
+/// A navigation pack for `sector` whose unit presents from `start` to
+/// `end` (90 kHz), padded to a sector.
+fn dvd_nav_pack(sector: u32, start: u32, end: u32) -> Vec<u8> {
+    let mut pack = dvd_cell_payload()[..14].to_vec();
+    pack.extend([0, 0, 1, 0xbb, 0, 6, 0x80, 0, 1, 4, 0xe1, 0xff]);
+    let mut pci = vec![0; 0x3d4];
+    pci[1..5].copy_from_slice(&sector.to_be_bytes());
+    pci[13..17].copy_from_slice(&start.to_be_bytes());
+    pci[17..21].copy_from_slice(&end.to_be_bytes());
+    pack.extend([0, 0, 1, 0xbf]);
+    pack.extend((pci.len() as u16).to_be_bytes());
+    pack.extend(pci);
+    pack.resize(2048, 0xff);
+    pack
+}
+
 #[test]
-fn dvd_playback_commands_remain_explicitly_unsupported() {
-    let menu = [0x30, 6, 0, 0, 0, 0x42, 0, 0];
-    for (pre, post, cell, command) in [
-        (1, 0, 0, menu),
-        (0, 0, 1, menu),
-        (0, 1, 0, [0x30, 0x26, 0, 0, 0, 0x42, 0, 0]), // conditional menu
-        (0, 1, 0, [0x30, 2, 0, 0, 0, 1, 0, 0]),       // another title
-        (0, 1, 0, [0x30, 8, 0, 0, 0, 0x42, 0, 0]),    // menu call with resume
-        (0, 1, 0, [0, 1, 0, 0, 0, 0, 0, 1]),          // command loop
+fn a_dvd_cell_reports_its_place_its_joins_and_its_navigation_pack_times() {
+    let (vmg, mut vts) = dvd_navigation();
+    be32(&mut vts, 4100, 343);
+    let pgc = &mut vts[4112..];
+    be16(pgc, 234, 312);
+    for index in 0..3 {
+        be16(pgc, 312 + index * 4, 7);
+        pgc[315 + index * 4] = index as u8 + 1;
+    }
+    // The title's second cell plays on seamlessly; its third restarts the
+    // clock.
+    pgc[240 + 48] |= 0x08;
+    pgc[240 + 48] |= 0x02;
+    // The last pack names a sector it is not in.
+    let vob = [
+        dvd_nav_pack(0, 0, 3003),
+        dvd_nav_pack(1, 3003, 6006),
+        dvd_nav_pack(9, 6006, 9009),
+    ]
+    .concat();
+    let bytes = iso(&[
+        ("VIDEO_TS/VIDEO_TS.IFO", vmg),
+        ("VIDEO_TS/VTS_01_0.IFO", vts),
+        ("VIDEO_TS/VTS_01_1.VOB", vob),
+    ]);
+    let analysis = inspect(
+        &mut Cursor::new(bytes.clone()),
+        Default::default(),
+        ProbeDepth::Full,
+    )
+    .unwrap();
+    let disc = analysis.disc.unwrap();
+    let cells: Vec<_> = disc.titles[0]
+        .segments
+        .iter()
+        .map(|segment| segment.dvd_cell.unwrap())
+        .collect();
+    // A title the probe does not sample has its cells timed all the same.
+    let unsampled = inspect(
+        &mut Cursor::new(bytes),
+        DiscSelection {
+            title_id: Some("99".into()),
+            ..Default::default()
+        },
+        ProbeDepth::Full,
+    )
+    .unwrap()
+    .disc
+    .unwrap();
+    assert!(
+        unsampled.titles[0]
+            .report
+            .warnings
+            .iter()
+            .any(|found| found.code == warning::DISC_TITLE_NOT_SAMPLED)
+    );
+    let unsampled_cells: Vec<_> = unsampled.titles[0]
+        .segments
+        .iter()
+        .map(|segment| segment.dvd_cell.unwrap())
+        .collect();
+    assert_eq!(unsampled_cells, cells);
+    assert_eq!(
+        cells,
+        [
+            crate::DvdCell {
+                first_sector: 1,
+                last_sector: 1,
+                last_unit_sector: 1,
+                vob_id: 7,
+                cell_id: 2,
+                start_90k: Some(3003),
+                end_90k: Some(6006),
+                ..Default::default()
+            },
+            crate::DvdCell {
+                first_sector: 2,
+                last_sector: 2,
+                last_unit_sector: 2,
+                vob_id: 7,
+                cell_id: 3,
+                seamless: true,
+                stc_discontinuity: true,
+                ..Default::default()
+            },
+        ]
+    );
+}
+
+fn dvd_command_table(vts: &mut [u8], pre: &[[u8; 8]], post: &[[u8; 8]], cell: &[[u8; 8]]) {
+    let count = pre.len() + post.len() + cell.len();
+    be32(vts, 4100, 335 + 8 * count as u32);
+    be16(vts, 4112 + 228, 312);
+    let at = 4112 + 312;
+    be16(vts, at, pre.len() as u16);
+    be16(vts, at + 2, post.len() as u16);
+    be16(vts, at + 4, cell.len() as u16);
+    for (index, command) in pre.iter().chain(post).chain(cell).enumerate() {
+        vts[at + 8 + index * 8..at + 16 + index * 8].copy_from_slice(command);
+    }
+}
+
+/// Whether the title is held for its commands.
+fn dvd_title_held(pre: &[[u8; 8]], post: &[[u8; 8]], cell: &[[u8; 8]]) -> bool {
+    let (vmg, mut vts) = dvd_navigation();
+    dvd_command_table(&mut vts, pre, post, cell);
+    let reference = navigation::dvd_titles(&vmg).unwrap().remove(0);
+    let (title, _) = navigation::dvd_title(&vts, &reference).unwrap();
+    let held = title
+        .report
+        .warnings
+        .iter()
+        .any(|warning| warning.code == "dvd_pgc_commands");
+    assert_eq!(held, title.report.status == ProbeStatus::Unsupported);
+    if !held {
+        assert_eq!(title.segments.len(), 2);
+    }
+    held
+}
+
+const MENU: [u8; 8] = [0x30, 6, 0, 0, 0, 0x42, 0, 0];
+
+#[test]
+fn dvd_commands_that_leave_the_cells_as_authored_keep_the_title() {
+    let set_register = [0x71, 0, 0, 3, 0, 0, 0, 0];
+    let compare_set = [0x61, 0, 0, 3, 0, 0x92, 0, 0];
+    let audio_stream = [0x51, 0, 0, 0, 0x80, 0, 0, 0];
+    let subpicture_stream = [0x51, 0, 0, 0, 0, 0x40, 0, 0];
+    let angle = [0x51, 0, 0, 0, 0, 0, 0x81, 0];
+    let button = [0x56, 0, 0, 0, 0x04, 0, 0, 0];
+    let set_and_compare = [0x80, 0x21, 0, 3, 0, 1, 0, 0];
+    let break_block = [0, 2, 0, 0, 0, 0, 0, 0];
+    for pre in [
+        set_register,
+        compare_set,
+        audio_stream,
+        subpicture_stream,
+        angle,
+        button,
+        set_and_compare,
+        break_block,
     ] {
-        let (vmg, mut vts) = dvd_navigation();
-        dvd_commands(&mut vts, pre, post, cell, command);
-        let reference = navigation::dvd_titles(&vmg).unwrap().remove(0);
-        let (title, _) = navigation::dvd_title(&vts, &reference).unwrap();
-        assert_eq!(title.report.status, ProbeStatus::Unsupported, "{command:?}");
-        assert!(
-            title
-                .report
-                .warnings
-                .iter()
-                .any(|warning| warning.code == "dvd_pgc_commands")
-        );
+        assert!(!dvd_title_held(&[pre], &[], &[]), "{pre:?}");
+        assert!(!dvd_title_held(&[], &[pre], &[]), "{pre:?}");
+    }
+    // A conditional goto forward over a stream selection, to a register set.
+    let pre = [[0, 0xa1, 0, 6, 0, 1, 0, 3], audio_stream, set_register];
+    assert!(!dvd_title_held(&pre, &[], &[]));
+    for post in [
+        [0x30, 1, 0, 0, 0, 0, 0, 0],       // exit
+        [0x30, 2, 0, 0, 0, 1, 0, 0],       // another title
+        [0x30, 3, 0, 0, 0, 2, 0, 0],       // a title of this set
+        [0x30, 5, 0, 1, 0, 2, 0, 0],       // a part of a title of this set
+        [0x30, 0x26, 0, 0, 0, 0x42, 0, 0], // conditional menu
+        [0x30, 8, 0, 0, 1, 0x83, 0, 0],    // menu call with resume
+    ] {
+        assert!(!dvd_title_held(&[], &[set_register, post], &[]), "{post:?}");
+    }
+}
+
+#[test]
+fn dvd_commands_that_can_change_which_cells_play_hold_the_title() {
+    let link_next_cell = [0x20, 1, 0, 0, 0, 0, 0, 2];
+    let link_chain = [0x20, 4, 0, 0, 0, 0, 0, 2];
+    let link_program = [0x20, 6, 0, 0, 0, 0, 0, 2];
+    let link_cell = [0x20, 7, 0, 0, 0, 0, 0, 2];
+    let set_then_link = [0x71, 1, 0, 3, 0, 0, 0, 2];
+    let stream_then_link = [0x51, 0, 0, 0, 0x80, 0, 0, 5];
+    let compare_then_link = [0xa0, 0x21, 0, 3, 0, 1, 0, 9];
+    let timer = [0x52, 0, 0, 0x10, 0, 2, 0, 0];
+    let parental = [0, 3, 0, 0, 0, 0, 0, 1];
+    let undecoded = [0xe0, 0, 0, 0, 0, 0, 0, 0];
+    for command in [
+        link_next_cell,
+        link_chain,
+        link_program,
+        link_cell,
+        set_then_link,
+        stream_then_link,
+        compare_then_link,
+        timer,
+        parental,
+        undecoded,
+    ] {
+        for (pre, post) in [(&[command][..], &[][..]), (&[], &[command])] {
+            assert!(dvd_title_held(pre, post, &[]), "{command:?}");
+        }
+    }
+    // A jump before the cells may skip them.
+    assert!(dvd_title_held(&[MENU], &[], &[]));
+    // Any cell command.
+    assert!(dvd_title_held(&[], &[], &[MENU]));
+    // A goto that loops, that goes back, or that leaves the block.
+    let set_register = [0x71, 0, 0, 3, 0, 0, 0, 0];
+    for pre in [
+        vec![[0, 1, 0, 0, 0, 0, 0, 1]],
+        vec![set_register, [0, 1, 0, 0, 0, 0, 0, 1]],
+        vec![[0, 1, 0, 0, 0, 0, 0, 3], set_register],
+        vec![[0, 1, 0, 0, 0, 0, 0, 0], set_register],
+    ] {
+        assert!(dvd_title_held(&pre, &[], &[]), "{pre:?}");
     }
 }
 
@@ -756,6 +1105,59 @@ fn dvd_navigation_rejects_cross_section_references_and_command_overflow() {
 }
 
 #[test]
+fn dvd_navigation_cut_short_or_lying_about_its_counts_is_refused_without_a_panic() {
+    let (vmg, vts) = dvd_navigation();
+    let reference = navigation::dvd_titles(&vmg).unwrap().remove(0);
+    assert!(navigation::dvd_title(&vts, &reference).is_ok());
+    for cut in 0..vmg.len() {
+        // The title table ends at 2068; what follows it is padding.
+        let read = navigation::dvd_titles(&vmg[..cut]);
+        assert!(cut >= 2068 || read.is_err(), "VMG cut at {cut}");
+    }
+    for cut in 0..vts.len() {
+        // The PGC table ends at 4424; what follows it is padding.
+        let read = navigation::dvd_title(&vts[..cut], &reference);
+        assert!(cut >= 4424 || read.is_err(), "VTS cut at {cut}");
+    }
+    // Each count at its largest, over tables that hold one entry.
+    for at in [2048, 2048 + 4] {
+        let mut lying = vmg.clone();
+        be16(&mut lying, at, u16::MAX);
+        let _ = navigation::dvd_titles(&lying);
+        let mut lying = vmg.clone();
+        be32(&mut lying, at, u32::MAX);
+        assert!(navigation::dvd_titles(&lying).is_err(), "VMG {at}");
+    }
+    for (at, wide) in [(2048, true), (2052, false), (4096, true), (4100, false)] {
+        let mut lying = vts.clone();
+        if wide {
+            be16(&mut lying, at, u16::MAX);
+        } else {
+            be32(&mut lying, at, u32::MAX);
+        }
+        assert!(
+            navigation::dvd_title(&lying, &reference).is_err(),
+            "VTS {at}"
+        );
+    }
+    // A program and cell count of 255 over a chain that lists three.
+    for at in [2, 3] {
+        let mut lying = vts.clone();
+        lying[4112 + at] = 0xff;
+        assert!(
+            navigation::dvd_title(&lying, &reference).is_err(),
+            "PGC {at}"
+        );
+    }
+    // Table sectors past the end of the file.
+    for pointer in [0xc8, 0xcc] {
+        let mut far = vts.clone();
+        be32(&mut far, pointer, u32::MAX);
+        assert!(navigation::dvd_title(&far, &reference).is_err());
+    }
+}
+
+#[test]
 fn dvd_first_angle_and_unsupported_interleaving_are_distinct() {
     let (vmg, mut vts) = dvd_navigation();
     let reference = navigation::dvd_titles(&vmg).unwrap().remove(0);
@@ -781,14 +1183,14 @@ fn dvd_first_angle_and_unsupported_interleaving_are_distinct() {
 
 /// A disc folder held in memory. Names are stored in lower case, as an
 /// extracted disc often is, and every call is recorded.
-struct MemoryFolder {
+pub(super) struct MemoryFolder {
     files: Vec<(String, Vec<u8>)>,
     listed: Vec<String>,
     read: std::collections::BTreeSet<String>,
 }
 
 impl MemoryFolder {
-    fn new(files: &[(&str, Vec<u8>)]) -> Self {
+    pub(super) fn new(files: &[(&str, Vec<u8>)]) -> Self {
         Self {
             files: files
                 .iter()
@@ -1435,4 +1837,440 @@ fn each_play_item_reports_the_bytes_it_plays_and_their_programs() {
             [(45_000, 90_000, None, None, None, None)]
         );
     }
+}
+
+#[test]
+fn a_play_all_lists_its_items_as_titles_unless_a_playlist_plays_one_alone() {
+    let clip = video_clip();
+    let packets = (clip.len() / 192) as u32;
+    let files = vec![
+        ("BDMV/index.bdmv", b"INDX0200".to_vec()),
+        // Episode 1 then episode 2; playlist 00002 plays episode 2 alone.
+        (
+            "BDMV/PLAYLIST/00001.MPLS",
+            mpls(&[("00001", 0, 65_536), ("00009", 0, 65_536)]),
+        ),
+        ("BDMV/PLAYLIST/00002.MPLS", mpls(&[("00009", 0, 65_536)])),
+        ("BDMV/CLIPINF/00001.CLPI", clip_information(packets)),
+        ("BDMV/CLIPINF/00009.CLPI", clip_information(packets)),
+        ("BDMV/STREAM/00001.M2TS", clip.clone()),
+        ("BDMV/STREAM/00009.M2TS", clip),
+    ];
+    let disc = inspect(
+        &mut Cursor::new(iso(&files)),
+        Default::default(),
+        ProbeDepth::Full,
+    )
+    .unwrap()
+    .disc
+    .unwrap();
+    let ids: Vec<&str> = disc.titles.iter().map(|title| title.id.as_str()).collect();
+    assert_eq!(ids, ["00001", "00002", "00001.1"]);
+    let part = &disc.titles[2];
+    assert_eq!(
+        part.part_of,
+        Some(crate::DiscTitlePart {
+            title_id: "00001".into(),
+            item: 0
+        })
+    );
+    assert_eq!(part.segments[0].path, "BDMV/STREAM/00001.M2TS");
+    assert_eq!(part.duration_seconds, Some(65_536.0 / 45_000.0));
+
+    // Chosen by its id, the part is read like any title.
+    let chosen = inspect(
+        &mut Cursor::new(iso(&files)),
+        DiscSelection {
+            title_id: Some("00001.1".into()),
+            ..Default::default()
+        },
+        ProbeDepth::Full,
+    )
+    .unwrap();
+    assert_eq!(
+        chosen.report.status,
+        ProbeStatus::Complete,
+        "{:?}",
+        chosen.report
+    );
+    assert_eq!(crate::test_facts::video_codec(&chosen), Some("h264"));
+    assert_eq!(chosen.duration_seconds, Some(65_536.0 / 45_000.0));
+    let disc = chosen.disc.unwrap();
+    assert_eq!(disc.selected_title_id.as_deref(), Some("00001.1"));
+    assert!(!disc.titles[2].streams.is_empty());
+}
+
+#[test]
+fn a_part_reads_only_what_its_playlist_read_and_an_unplayable_playlist_lists_none() {
+    let clip = video_clip();
+    let packets = (clip.len() / 192) as u32;
+    // Item 0 of playlist 00004 is a still, so that playlist cannot play.
+    let mut held = mpls(&[("00007", 0, 32_768), ("00008", 0, 32_768)]);
+    held[40 + 4 + 6 + 2 + 29] = 1;
+    let mut files = vec![
+        ("BDMV/index.bdmv", b"INDX0200".to_vec()),
+        ("BDMV/PLAYLIST/00001.MPLS", mpls(&[("00002", 0, 65_536)])),
+        // As long as 00001 and later on the disc: not its film.
+        (
+            "BDMV/PLAYLIST/00003.MPLS",
+            mpls(&[("00005", 0, 32_768), ("00006", 0, 32_768)]),
+        ),
+        ("BDMV/PLAYLIST/00004.MPLS", held),
+    ];
+    for clip_id in ["00002", "00005", "00006", "00007", "00008"] {
+        files.push((
+            Box::leak(format!("BDMV/CLIPINF/{clip_id}.CLPI").into_boxed_str()),
+            clip_information(packets),
+        ));
+        files.push((
+            Box::leak(format!("BDMV/STREAM/{clip_id}.M2TS").into_boxed_str()),
+            clip.clone(),
+        ));
+    }
+    let not_sampled = |title: &DiscTitle| {
+        title
+            .report
+            .warnings
+            .iter()
+            .any(|found| found.code == warning::DISC_TITLE_NOT_SAMPLED)
+    };
+
+    let mut source = BoundedSource::new(Cursor::new(iso(&files)), 64 * 1024 * 1024);
+    let analysis = inspect(&mut source, Default::default(), ProbeDepth::Full).unwrap();
+    let disc = analysis.disc.unwrap();
+    assert_eq!(disc.selected_title_id.as_deref(), Some("00001"));
+    let ids: Vec<&str> = disc.titles.iter().map(|title| title.id.as_str()).collect();
+    assert_eq!(ids, ["00001", "00003", "00004", "00003.1", "00003.2"]);
+    assert_eq!(disc.titles[2].report.status, ProbeStatus::Unsupported);
+    // 00003 was not read, so neither are its parts.
+    for title in &disc.titles[1..] {
+        if title.id != "00004" {
+            assert!(not_sampled(title), "{}: {:?}", title.id, title.report);
+        }
+    }
+
+    // Asked for, 00003 is read, and its parts with it, at no further cost.
+    let chosen = |title_id: &str| {
+        let mut source = BoundedSource::new(Cursor::new(iso(&files)), 64 * 1024 * 1024);
+        let analysis = inspect(
+            &mut source,
+            DiscSelection {
+                title_id: Some(title_id.into()),
+                ..Default::default()
+            },
+            ProbeDepth::Full,
+        )
+        .unwrap();
+        (analysis.disc.unwrap(), source.bytes_read)
+    };
+    let (disc, parent_read) = chosen("00003");
+    for part in &disc.titles[3..] {
+        assert!(!not_sampled(part), "{}: {:?}", part.id, part.report);
+        assert_eq!(part.part_of.as_ref().unwrap().title_id, "00003");
+    }
+    // A part asked for is read on its own, reading less than its playlist.
+    let (disc, part_read) = chosen("00003.2");
+    assert!(!not_sampled(&disc.titles[4]));
+    assert!(part_read < parent_read, "{part_read} {parent_read}");
+}
+
+/// Where chain `index` of `count` sits in [`dvd_chains`]' title set.
+fn dvd_chain_at(count: usize, index: usize) -> usize {
+    4096 + 8 + 8 * count + 400 * index
+}
+
+/// A disc whose one title runs through `chains`, each the seconds of its
+/// cells, one program per cell, and whose parts are `parts` (chain,
+/// program). The cells' sectors count up from 0 across the chains, and
+/// each chain links on to the next.
+fn dvd_chains(chains: &[&[u8]], parts: &[(u16, u16)]) -> (Vec<u8>, Vec<u8>) {
+    let (vmg, mut vts) = dvd_navigation();
+    vts[2048..].fill(0);
+    be16(&mut vts, 2048, 1);
+    be32(&mut vts, 2052, 11 + 4 * parts.len() as u32);
+    be32(&mut vts, 2056, 12);
+    for (index, (chain, program)) in parts.iter().enumerate() {
+        be16(&mut vts, 2060 + index * 4, *chain);
+        be16(&mut vts, 2062 + index * 4, *program);
+    }
+    let count = chains.len();
+    be16(&mut vts, 4096, count as u16);
+    be32(&mut vts, 4100, (dvd_chain_at(count, count) - 4097) as u32);
+    let mut sector = 0;
+    for (index, cells) in chains.iter().enumerate() {
+        let at = dvd_chain_at(count, index);
+        be32(&mut vts, 4108 + index * 8, (at - 4096) as u32);
+        let pgc = &mut vts[at..at + 400];
+        pgc[2] = cells.len() as u8;
+        pgc[3] = cells.len() as u8;
+        be16(pgc, 12, 0x8000);
+        be16(pgc, 14, 0x8100);
+        be32(pgc, 28, 0x8000_0000);
+        be32(pgc, 0xa4, 0x0010_8080);
+        if index + 1 < count {
+            be16(pgc, 0x9c, index as u16 + 2);
+        }
+        be16(pgc, 230, 236);
+        be16(pgc, 232, 240);
+        for (cell_index, seconds) in cells.iter().enumerate() {
+            pgc[236 + cell_index] = cell_index as u8 + 1;
+            let cell = &mut pgc[240 + cell_index * 24..264 + cell_index * 24];
+            cell[6] = *seconds;
+            cell[7] = 0x40;
+            be32(cell, 8, sector);
+            be32(cell, 16, sector);
+            be32(cell, 20, sector);
+            sector += 1;
+        }
+    }
+    (vmg, vts)
+}
+
+/// The title [`dvd_chains`]' disc holds, read from its navigation.
+fn dvd_chained_title(vmg: &[u8], vts: &[u8]) -> (DiscTitle, Vec<navigation::DvdCell>) {
+    let reference = navigation::dvd_titles(vmg).unwrap().remove(0);
+    navigation::dvd_title(vts, &reference).unwrap()
+}
+
+/// The code a held title carries, after checking it lists no cells.
+fn dvd_chained_hold(vmg: &[u8], vts: &[u8]) -> String {
+    let (title, cells) = dvd_chained_title(vmg, vts);
+    assert_eq!(title.report.status, ProbeStatus::Unsupported);
+    assert!(cells.is_empty() && title.segments.is_empty());
+    assert_eq!(title.report.warnings.len(), 1);
+    title.report.warnings[0].code.clone()
+}
+
+fn dvd_chained_sectors(title: &DiscTitle) -> Vec<(u32, u32)> {
+    title
+        .segments
+        .iter()
+        .map(|segment| {
+            let cell = segment.dvd_cell.unwrap();
+            (cell.first_sector, cell.last_sector)
+        })
+        .collect()
+}
+
+#[test]
+fn a_dvd_title_through_two_linked_chains_is_one_title_with_their_cells_in_order() {
+    let (vmg, vts) = dvd_chains(&[&[1, 2], &[3]], &[(1, 1), (1, 2), (2, 1)]);
+    let (title, cells) = dvd_chained_title(&vmg, &vts);
+    assert_eq!(title.report.status, ProbeStatus::Incomplete);
+    assert!(title.report.warnings.is_empty());
+    assert_eq!(dvd_chained_sectors(&title), [(0, 0), (1, 1), (2, 2)]);
+    assert_eq!(
+        cells
+            .iter()
+            .map(|cell| (cell.first_sector, cell.last_sector))
+            .collect::<Vec<_>>(),
+        [(0, 0), (1, 1), (2, 2)]
+    );
+    assert_eq!(title.duration_seconds, Some(6.0));
+    assert_eq!(
+        title
+            .chapters
+            .iter()
+            .map(|chapter| (
+                chapter.id.as_str(),
+                chapter.start_seconds,
+                chapter.end_seconds
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("1", 0.0, Some(1.0)),
+            ("2", 1.0, Some(3.0)),
+            ("3", 3.0, Some(6.0))
+        ]
+    );
+    assert_eq!(title.subpicture_palette[0], 0x0010_8080);
+    assert!(!title.streams.is_empty());
+
+    // Read from the image, each cell keeps its own byte range of the title
+    // set's video and the title's media is read through all of them.
+    let bytes = iso(&[
+        ("VIDEO_TS/VIDEO_TS.IFO", vmg),
+        ("VIDEO_TS/VTS_01_0.IFO", vts),
+        ("VIDEO_TS/VTS_01_1.VOB", dvd_cell_payload().repeat(3)),
+    ]);
+    let analysis = inspect(
+        &mut Cursor::new(bytes),
+        Default::default(),
+        ProbeDepth::Full,
+    )
+    .unwrap();
+    assert_eq!(analysis.report.status, ProbeStatus::Complete);
+    let disc = analysis.disc.unwrap();
+    assert_eq!(disc.titles[0].report.status, ProbeStatus::Complete);
+    assert_eq!(
+        disc.titles[0]
+            .segments
+            .iter()
+            .map(|segment| segment.path.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "VIDEO_TS/VTS_01_TITLE.VOB#0-0",
+            "VIDEO_TS/VTS_01_TITLE.VOB#1-1",
+            "VIDEO_TS/VTS_01_TITLE.VOB#2-2"
+        ]
+    );
+}
+
+#[test]
+fn a_dvd_chapter_may_run_across_a_chain_boundary_and_times_add_up_across_chains() {
+    // The title starts at the first chain's second program; the chains it
+    // links on to play from their first. Its second part starts in the
+    // middle of the second chain, so its first runs from the first chain
+    // into the second.
+    let (vmg, vts) = dvd_chains(&[&[1, 2], &[3, 4], &[5]], &[(1, 2), (2, 2), (3, 1)]);
+    let (title, cells) = dvd_chained_title(&vmg, &vts);
+    assert_eq!(title.report.status, ProbeStatus::Incomplete);
+    assert_eq!(
+        dvd_chained_sectors(&title),
+        [(1, 1), (2, 2), (3, 3), (4, 4)]
+    );
+    assert_eq!(cells.len(), 4);
+    assert_eq!(title.duration_seconds, Some(14.0));
+    assert_eq!(
+        title
+            .segments
+            .iter()
+            .map(|segment| segment.out_seconds)
+            .sum::<f64>(),
+        14.0
+    );
+    assert_eq!(
+        title
+            .chapters
+            .iter()
+            .map(|chapter| (chapter.start_seconds, chapter.end_seconds))
+            .collect::<Vec<_>>(),
+        [(0.0, Some(5.0)), (5.0, Some(9.0)), (9.0, Some(14.0))]
+    );
+}
+
+#[test]
+fn a_dvd_title_whose_chains_loop_or_are_revisited_is_held() {
+    // The last chain links back to the first, or to itself.
+    for back in [1, 2] {
+        let (vmg, mut vts) = dvd_chains(&[&[1], &[2]], &[(1, 1), (2, 1)]);
+        be16(&mut vts, dvd_chain_at(2, 1) + 0x9c, back);
+        assert_eq!(dvd_chained_hold(&vmg, &vts), warning::DVD_PGC_LOOP);
+    }
+    // A last chain linking on out of the title is not a loop.
+    let (vmg, mut vts) = dvd_chains(&[&[1], &[2], &[3]], &[(1, 1), (2, 1)]);
+    be16(&mut vts, dvd_chain_at(3, 1) + 0x9c, 3);
+    assert_eq!(
+        dvd_chained_title(&vmg, &vts).0.report.status,
+        ProbeStatus::Incomplete
+    );
+    // The parts return to a chain they left.
+    let (vmg, vts) = dvd_chains(&[&[1, 2], &[3]], &[(1, 1), (2, 1), (1, 2)]);
+    assert_eq!(dvd_chained_hold(&vmg, &vts), warning::DVD_PGC_REVISITED);
+    // The parts name the same chain twice in a row only in one run.
+    let (vmg, vts) = dvd_chains(&[&[1], &[2]], &[(1, 1), (2, 1), (2, 1)]);
+    assert!(matches!(
+        navigation::dvd_title(&vts, &navigation::dvd_titles(&vmg).unwrap()[0]),
+        Err(ImageError::Malformed(
+            "DVD chapter programs are not sequential"
+        ))
+    ));
+}
+
+#[test]
+fn a_dvd_title_whose_chains_are_not_linked_in_part_order_is_held() {
+    // The first chain links to none, or past the second.
+    for next in [0, 3] {
+        let (vmg, mut vts) = dvd_chains(&[&[1], &[2], &[3]], &[(1, 1), (2, 1)]);
+        be16(&mut vts, dvd_chain_at(3, 0) + 0x9c, next);
+        assert_eq!(dvd_chained_hold(&vmg, &vts), warning::DVD_MULTIPLE_PGCS);
+    }
+    // The parts list the chains against their links.
+    let (vmg, vts) = dvd_chains(&[&[1], &[2]], &[(2, 1), (1, 1)]);
+    assert_eq!(dvd_chained_hold(&vmg, &vts), warning::DVD_MULTIPLE_PGCS);
+    // A part names a chain the table lacks.
+    let (vmg, vts) = dvd_chains(&[&[1]], &[(1, 1), (2, 1)]);
+    assert!(matches!(
+        navigation::dvd_title(&vts, &navigation::dvd_titles(&vmg).unwrap()[0]),
+        Err(ImageError::Malformed("DVD missing PGC"))
+    ));
+}
+
+#[test]
+fn a_dvd_title_of_several_chains_with_angles_is_held() {
+    // An angle block in a later chain.
+    let (vmg, mut vts) = dvd_chains(&[&[1], &[2, 3]], &[(1, 1), (2, 1)]);
+    let cells = dvd_chain_at(2, 1) + 240;
+    vts[cells] = 0x50;
+    vts[cells + 24] = 0xd0;
+    assert_eq!(dvd_chained_hold(&vmg, &vts), warning::DVD_PGC_CHAIN_ANGLES);
+    // The title is listed with angles.
+    let (mut vmg, vts) = dvd_chains(&[&[1], &[2]], &[(1, 1), (2, 1)]);
+    vmg[2057] = 2;
+    assert_eq!(dvd_chained_hold(&vmg, &vts), warning::DVD_PGC_CHAIN_ANGLES);
+}
+
+#[test]
+fn a_dvd_title_whose_chains_differ_or_can_leave_the_order_is_held() {
+    // Streams, then palette.
+    for byte in [14 + 1, 0xa4 + 3] {
+        let (vmg, mut vts) = dvd_chains(&[&[1], &[2]], &[(1, 1), (2, 1)]);
+        vts[dvd_chain_at(2, 1) + byte] ^= 1;
+        assert_eq!(
+            dvd_chained_hold(&vmg, &vts),
+            warning::DVD_PGC_STREAMS_DIFFER
+        );
+    }
+    // A later chain that is a still.
+    let (vmg, mut vts) = dvd_chains(&[&[1], &[2]], &[(1, 1), (2, 1)]);
+    vts[dvd_chain_at(2, 1) + 162] = 1;
+    assert_eq!(dvd_chained_hold(&vmg, &vts), warning::DVD_INTERACTIVE_PGC);
+
+    // A post-command block: the title's last chain may end the title with
+    // an exit, but a chain before it may not leave its link.
+    let exit = [0x30, 1, 0, 0, 0, 0, 0, 0];
+    for (chain, held) in [(0, true), (1, false)] {
+        let (vmg, mut vts) = dvd_chains(&[&[1], &[2]], &[(1, 1), (2, 1)]);
+        let at = dvd_chain_at(2, chain);
+        be16(&mut vts, at + 228, 300);
+        be16(&mut vts, at + 300 + 2, 1);
+        vts[at + 308..at + 316].copy_from_slice(&exit);
+        let (title, cells) = dvd_chained_title(&vmg, &vts);
+        assert_eq!(title.report.status == ProbeStatus::Unsupported, held);
+        assert_eq!(
+            title
+                .report
+                .warnings
+                .iter()
+                .map(|warning| warning.code.as_str())
+                .collect::<Vec<_>>(),
+            if held {
+                vec![warning::DVD_PGC_COMMANDS]
+            } else {
+                vec![]
+            }
+        );
+        assert_eq!(cells.len(), 2);
+    }
+}
+
+#[test]
+fn a_dvd_title_through_more_chains_than_the_bound_is_refused_before_reading_them() {
+    let (vmg, mut vts) = dvd_chains(&[&[1], &[2], &[3]], &[(1, 1), (2, 1), (3, 1)]);
+    assert_eq!(
+        dvd_chained_title(&vmg, &vts).0.report.status,
+        ProbeStatus::Incomplete
+    );
+    // A thousand parts, each in a chain of its own, most of them missing.
+    be32(&mut vts, 2052, 11 + 4 * 1000);
+    for part in 0..1000 {
+        be16(&mut vts, 2060 + part * 4, part as u16 + 1);
+        be16(&mut vts, 2062 + part * 4, 1);
+    }
+    be32(&mut vts, 0xcc, 0);
+    let reference = navigation::dvd_titles(&vmg).unwrap().remove(0);
+    assert!(matches!(
+        navigation::dvd_title(&vts, &reference),
+        Err(ImageError::Malformed("DVD title chain count"))
+    ));
 }

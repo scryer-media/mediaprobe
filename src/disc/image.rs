@@ -54,10 +54,25 @@ pub(super) struct Image {
 struct Reader<'a> {
     source: &'a mut dyn MediaSource,
     remaining: u64,
-    entries: usize,
+    remaining_entries: usize,
+    remaining_extents: usize,
+    directory_limit: u64,
+    read_udf_label: bool,
     path_bytes: usize,
 }
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    fn probe(source: &'a mut dyn MediaSource) -> Self {
+        Self {
+            source,
+            remaining: METADATA_BUDGET,
+            remaining_entries: ENTRY_LIMIT,
+            remaining_extents: usize::MAX,
+            directory_limit: DIRECTORY_LIMIT,
+            read_udf_label: false,
+            path_bytes: 0,
+        }
+    }
+
     fn read(&mut self, offset: u64, length: u64) -> Result<Vec<u8>> {
         if length > self.remaining {
             return Err(ImageError::Budget);
@@ -75,7 +90,7 @@ impl Reader<'_> {
         Ok(bytes)
     }
     fn file(&mut self, file: &ImageFile) -> Result<Vec<u8>> {
-        if file.length > DIRECTORY_LIMIT || file.length > self.remaining {
+        if file.length > self.directory_limit || file.length > self.remaining {
             return Err(ImageError::Budget);
         }
         self.remaining -= file.length;
@@ -100,10 +115,10 @@ impl Reader<'_> {
         })
     }
     fn entry(&mut self, depth: usize) -> Result<()> {
-        self.entries += 1;
-        if depth > 32 || self.entries > ENTRY_LIMIT {
+        if depth > 32 || self.remaining_entries == 0 {
             return Err(ImageError::Budget);
         }
+        self.remaining_entries -= 1;
         Ok(())
     }
 }
@@ -127,12 +142,28 @@ pub(super) fn read_file(source: &mut dyn MediaSource, file: &ImageFile) -> Resul
 }
 
 pub(super) fn open(source: &mut dyn MediaSource) -> Result<Image> {
-    let mut reader = Reader {
+    inventory(Reader::probe(source))
+}
+
+/// A full listing can need one 2 KiB UDF file entry per file, in addition
+/// to the directory records. Leave room for 100,000 files and their parents.
+pub(super) const INVENTORY_BUDGET: u64 = 256 * 1024 * 1024;
+
+pub(super) fn open_inventory(source: &mut dyn MediaSource) -> Result<Image> {
+    inventory(Reader {
         source,
-        remaining: METADATA_BUDGET,
-        entries: 0,
+        remaining: INVENTORY_BUDGET,
+        remaining_entries: 131_072,
+        // Bound expansion through fragmented UDF metadata partitions.
+        remaining_extents: 1_048_576,
+        directory_limit: 16 * 1024 * 1024,
+        read_udf_label: true,
         path_bytes: 0,
-    };
+    })
+}
+
+fn inventory(mut reader: Reader<'_>) -> Result<Image> {
+    let budget = reader.remaining;
     let sectors = reader.source.len() / BLOCK;
     // UDF takes precedence over the limited ISO bridge directory tree.
     let mut anchor = None;
@@ -164,7 +195,7 @@ pub(super) fn open(source: &mut dyn MediaSource) -> Result<Image> {
     } else {
         iso9660(&mut reader)?
     };
-    image.bytes_read = METADATA_BUDGET - reader.remaining;
+    image.bytes_read = budget - reader.remaining;
     Ok(image)
 }
 
@@ -766,10 +797,34 @@ fn udf_volume(reader: &mut Reader<'_>, mut start: u32, mut length: u32) -> Resul
     )?;
     Ok(Image {
         filesystem: "UDF".into(),
-        volume_label: None,
+        volume_label: reader.read_udf_label.then(|| udf_label(&logical)).flatten(),
         files,
         bytes_read: 0,
     })
+}
+
+/// The last byte of a fixed-width d-string counts the encoded bytes,
+/// including the compression ID. A missing or bad label is non-fatal.
+fn udf_label(logical: &[u8]) -> Option<String> {
+    let (length, field) = logical.get(84..212)?.split_last()?;
+    udf_string(field.get(..usize::from(*length))?).ok()
+}
+
+fn udf_string(encoded: &[u8]) -> Result<String> {
+    match encoded.split_first() {
+        Some((8, bytes)) => Ok(bytes.iter().copied().map(char::from).collect()),
+        Some((16, bytes)) if bytes.len().is_multiple_of(2) => String::from_utf16(
+            &bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_be_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|_| ImageError::Malformed("invalid UDF Unicode name")),
+        _ => Err(ImageError::Unsupported("UDF filename compression")),
+    }
 }
 
 fn udf_file(
@@ -801,7 +856,8 @@ fn udf_file(
         return Err(ImageError::Unsupported("UDF record-oriented file"));
     }
     let kind = bytes[27];
-    if !matches!(kind, 4 | 5 | 250 | 251) {
+    // UDF real-time files (249) use regular file allocation descriptors.
+    if !matches!(kind, 4 | 5 | 249 | 250 | 251) {
         return Err(ImageError::Unsupported("UDF non-regular file type"));
     }
     let length = le64(&bytes, 56)?;
@@ -892,7 +948,12 @@ fn allocation_descriptors(
         let part = if mode == 1 { le16(ad, 8)? } else { partition };
         match raw >> 30 {
             0 => {
-                extents.extend(mapped(maps, part, block, length)?);
+                let physical = mapped(maps, part, block, length)?;
+                reader.remaining_extents = reader
+                    .remaining_extents
+                    .checked_sub(physical.len())
+                    .ok_or(ImageError::Budget)?;
+                extents.extend(physical);
                 logical_extents.push(Extent {
                     offset: u64::from(block) * BLOCK,
                     length,
@@ -986,30 +1047,14 @@ fn udf_directory(
             continue;
         }
         let encoded = &fid[name_at..name_at + name_length];
-        let name = match encoded.first() {
-            Some(8) => encoded[1..]
-                .iter()
-                .map(|byte| char::from(*byte))
-                .collect::<String>(),
-            Some(16) if (encoded.len() - 1) % 2 == 0 => String::from_utf16(
-                &encoded[1..]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-                    .collect::<Vec<_>>(),
-            )
-            .map_err(|_| ImageError::Malformed("invalid UDF Unicode name"))?,
-            _ => return Err(ImageError::Unsupported("UDF filename compression")),
-        };
-        let name = filename(&name)?;
+        let name = filename(&udf_string(encoded)?)?;
         let key = reader.path(path, name)?;
         let (child, part, _) = long_ad(fid, 20)?;
         if fid[18] & 2 != 0 {
             udf_directory(reader, maps, part, child, &key, depth + 1, visited, files)?;
         } else {
             let (file, kind, _) = udf_file(reader, maps, part, child)?;
-            if kind != 5 {
+            if !matches!(kind, 5 | 249) {
                 return Err(ImageError::Malformed("UDF regular file has invalid type"));
             }
             if files.insert(key, file).is_some() {
@@ -1066,12 +1111,7 @@ mod tests {
     #[test]
     fn inventory_paths_are_charged_until_the_path_budget_is_spent() {
         let mut image = std::io::Cursor::new(Vec::<u8>::new());
-        let mut reader = Reader {
-            source: &mut image,
-            remaining: METADATA_BUDGET,
-            entries: 0,
-            path_bytes: 0,
-        };
+        let mut reader = Reader::probe(&mut image);
         assert_eq!(reader.path("", "BDMV".into()).unwrap(), "BDMV");
         assert_eq!(
             reader.path("BDMV", "PLAYLIST".into()).unwrap(),
