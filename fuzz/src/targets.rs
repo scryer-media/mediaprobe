@@ -332,7 +332,11 @@ pub fn dvd_menu(data: &[u8]) {
     assert!(taken <= 512 * 1024 * 1024, "menu read {taken} bytes");
     assert!(menu.pages.len() <= 256, "{} pages", menu.pages.len());
     let mut held = 0usize;
-    for page in menu.pages.iter().filter(|page| page.program_chain.is_some()) {
+    for page in menu
+        .pages
+        .iter()
+        .filter(|page| page.program_chain.is_some())
+    {
         assert!(page.buttons.len() <= 36, "{} buttons", page.buttons.len());
         assert!(page.buttons.iter().all(|button| button.targets.len() <= 1));
         if let Some(subpicture) = &page.subpicture {
@@ -342,7 +346,10 @@ pub fn dvd_menu(data: &[u8]) {
             held += size;
         }
     }
-    assert!(held <= 64 * 1024 * 1024, "menu held {held} bytes of subpictures");
+    assert!(
+        held <= 64 * 1024 * 1024,
+        "menu held {held} bytes of subpictures"
+    );
 }
 
 /// Disc folders, as [`folder_files`] builds them.
