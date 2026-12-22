@@ -118,7 +118,8 @@ pub(super) struct Disc<'a> {
     /// The movie object of each numbered index title, from title 1; `None`
     /// for a title that runs no movie object.
     pub title_objects: &'a [Option<usize>],
-    /// The playlists known to carry menu pages.
+    /// The playlists known to be menus: those whose pages are always on
+    /// show, not a title's pop-up menu.
     pub menus: &'a BTreeSet<u32>,
     pub top_menu: bool,
     pub first_play: bool,

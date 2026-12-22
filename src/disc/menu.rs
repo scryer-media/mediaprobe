@@ -206,16 +206,16 @@ fn read_menu(folder: &mut dyn DiscFolder, language: Option<&str>) -> Result<Disc
         }
     }
     let Walk {
-        mut groups,
-        failed,
-        playlists,
-        ..
+        mut groups, failed, ..
     } = walk;
     // With every menu's playlist known, each button is followed again: a
-    // run of playlists ends where it comes back to a menu.
-    let menus: BTreeSet<u32> = playlists
+    // run of playlists ends where it comes back to a menu. A playlist whose
+    // graphics are a pop-up menu is a title that plays through, not a menu
+    // to come back to.
+    let menus: BTreeSet<u32> = groups
         .iter()
-        .filter_map(|(number, group)| group.map(|_| *number))
+        .filter(|group| group.pages.iter().any(|page| !page.pop_up))
+        .map(|group| group.playlist)
         .collect();
     // The second pass has a budget of its own.
     let steps = Cell::new(hdmv::MENU_STEP_LIMIT);
@@ -314,27 +314,8 @@ impl Walk<'_> {
         source: &mut dyn MediaSource,
         playlist: &DiscTitle,
     ) -> Result<Option<Paged>> {
-        // A play item whose stream table offers no interactive graphics is
-        // not read: a title's feature clips are passed over unread. Each
-        // clip says whether its play item's table declares graphics.
-        let clips = playlist
-            .segments
-            .iter()
-            .enumerate()
-            .filter_map(|(at, segment)| match playlist.stream_tables.get(at) {
-                None => Some((&segment.path, false)),
-                Some(table) if !table.menus.is_empty() => Some((&segment.path, true)),
-                Some(_) => None,
-            })
-            .chain(
-                playlist
-                    .subpaths
-                    .iter()
-                    .flat_map(|path| &path.clips)
-                    .map(|clip| (clip, false)),
-            );
-        for (clip, declared) in clips {
-            if !self.clips_read.insert(clip.clone()) {
+        for (clip, declared) in graphics_clips(playlist, &mut self.failed) {
+            if !self.clips_read.insert(clip.to_string()) {
                 continue;
             }
             if self.clips_read.len() > CLIP_LIMIT {
@@ -353,6 +334,52 @@ impl Walk<'_> {
         }
         Ok(None)
     }
+}
+
+/// The clips that may carry the graphics of `playlist`, in the order to read
+/// them, each with whether a stream table says it does.
+///
+/// A play item's stream table places its graphics in the item's own clip or
+/// in a subpath's, and no other clip is named for that item: a title's
+/// feature clips are passed over unread. Only a playlist with an item that
+/// has no table, which says nothing, has that item's clip and every
+/// subpath's searched. Graphics placed in a subpath the playlist does not
+/// have set `misplaced`: they are declared, and cannot be found.
+fn graphics_clips<'a>(playlist: &'a DiscTitle, misplaced: &mut bool) -> Vec<(&'a str, bool)> {
+    let mut clips = Vec::new();
+    // Many items may name one subpath; its clips are listed once.
+    let mut named = BTreeSet::new();
+    let mut undeclared = false;
+    for (at, segment) in playlist.segments.iter().enumerate() {
+        // The playlist lists each distinct table once; its item says which.
+        let table = playlist
+            .play_items
+            .get(at)
+            .and_then(|item| item.stream_table)
+            .and_then(|table| playlist.stream_tables.get(table as usize));
+        let Some(table) = table else {
+            undeclared = true;
+            clips.push((segment.path.as_str(), false));
+            continue;
+        };
+        if table.menus.iter().any(|stream| stream.subpath.is_none()) {
+            clips.push((segment.path.as_str(), true));
+        }
+        for number in table.menus.iter().filter_map(|stream| stream.subpath) {
+            if !named.insert(number) {
+                continue;
+            }
+            match playlist.subpaths.get(usize::from(number)) {
+                Some(path) => clips.extend(path.clips.iter().map(|clip| (clip.as_str(), true))),
+                None => *misplaced = true,
+            }
+        }
+    }
+    if undeclared {
+        let searched = playlist.subpaths.iter().flat_map(|path| &path.clips);
+        clips.extend(searched.map(|clip| (clip.as_str(), false)));
+    }
+    clips
 }
 
 /// Numbers the pages of every group in turn, and points each `page` target
@@ -698,8 +725,11 @@ fn pages(
         return Err(Unreadable);
     }
     let mut reader = header;
-    // A stream model of 0 (multiplexed) carries two timeouts.
-    if reader.u8()? & 0x80 == 0 {
+    // A stream model of 0 (multiplexed) carries two timeouts. The bit after
+    // it is the user interface model: 0 always on, 1 pop-up.
+    let models = reader.u8()?;
+    let pop_up = models & 0x40 != 0;
+    if models & 0x80 == 0 {
         reader.skip(10)?;
     }
     reader.skip(3)?;
@@ -736,6 +766,7 @@ fn pages(
             height,
             background: background.clone(),
             buttons,
+            pop_up,
             ..MenuPage::default()
         });
         all_commands.push(commands);

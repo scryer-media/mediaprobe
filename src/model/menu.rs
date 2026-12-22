@@ -69,6 +69,13 @@ pub struct MenuPage {
     /// buttons lead to.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub titles: Vec<u32>,
+    /// Blu-ray: whether the page is a pop-up menu, shown over a playing
+    /// title only when the viewer asks for it. Its [`playlist`](Self::playlist)
+    /// is then a title with a menu of its own, not a menu, and a button
+    /// that leads to that playlist plays the title. `false` for a page
+    /// that is always on show.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pop_up: bool,
     /// DVD: the subpicture the page's buttons are drawn from; `None` on a
     /// Blu-ray, and on a DVD page whose subpicture is scrambled or was not
     /// found in the page's first cell.

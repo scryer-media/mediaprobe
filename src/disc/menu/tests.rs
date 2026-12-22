@@ -182,7 +182,12 @@ fn button_bytes(button: &Button) -> Vec<u8> {
 /// A composition of pages, each a page id, palette id and groups of
 /// buttons, with the length field it states for what follows it.
 fn composition(pages: &[(u8, u8, Vec<Vec<Button>>)]) -> Vec<u8> {
-    let mut body = vec![0x80, 0, 0, 0, pages.len() as u8];
+    modelled_composition(0x80, pages)
+}
+
+/// A composition whose stream and user interface model byte is `models`.
+fn modelled_composition(models: u8, pages: &[(u8, u8, Vec<Vec<Button>>)]) -> Vec<u8> {
+    let mut body = vec![models, 0, 0, 0, pages.len() as u8];
     for (id, palette, groups) in pages {
         body.extend([*id, 0]);
         body.extend([0; 8]);
@@ -897,4 +902,192 @@ fn a_composition_cut_at_every_length_is_refused_without_a_panic() {
         let read = pages(&set, &MenuBackground::default(), &disc, &mut budget);
         assert!(read.is_err(), "cut at {cut}");
     }
+}
+
+/// Play item `item` of a playlist, with a stream table of its own.
+struct Item {
+    clip: &'static str,
+    /// Where the table places an interactive graphics stream: outer `None`
+    /// for none, inner `None` for the item's own clip, or a subpath.
+    graphics: Option<Option<u8>>,
+}
+
+/// A playlist whose items each have a stream table, and whose subpaths each
+/// play one clip.
+fn tabled_playlist(items: &[Item], subpaths: &[&str]) -> Vec<u8> {
+    let mut list = vec![0, 0];
+    list.extend((items.len() as u16).to_be_bytes());
+    list.extend((subpaths.len() as u16).to_be_bytes());
+    for item in items {
+        let mut table = vec![0; 14];
+        if let Some(place) = item.graphics {
+            table[5] = 1;
+            let mut entry = match place {
+                None => vec![1, 0x14, 0x00],
+                Some(subpath) => vec![2, subpath, 0, 0x14, 0x00],
+            };
+            entry.resize(9, 0);
+            table.push(9);
+            table.extend(entry);
+            table.extend([5, 0x91]);
+            table.extend(b"eng");
+            table.push(0);
+        }
+        let mut bytes = item.clip.as_bytes().to_vec();
+        bytes.extend(b"M2TS");
+        bytes.extend([0, 1, 0]);
+        bytes.extend(45_000_u32.to_be_bytes());
+        bytes.extend(900_000_u32.to_be_bytes());
+        bytes.resize(32, 0);
+        bytes.extend((table.len() as u16).to_be_bytes());
+        bytes.extend(table);
+        list.extend((bytes.len() as u16).to_be_bytes());
+        list.extend(bytes);
+    }
+    for clip in subpaths {
+        let mut item = clip.as_bytes().to_vec();
+        item.extend(b"M2TS");
+        item.resize(20, 0);
+        // An interactive graphics subpath of one item.
+        let mut path = vec![0, 3, 0, 0, 0, 1];
+        path.extend((item.len() as u16).to_be_bytes());
+        path.extend(item);
+        list.extend((path.len() as u32).to_be_bytes());
+        list.extend(path);
+    }
+    let mut bytes = b"MPLS0200".to_vec();
+    bytes.extend(40_u32.to_be_bytes());
+    bytes.resize(40, 0);
+    bytes.extend((list.len() as u32).to_be_bytes());
+    bytes.extend(list);
+    bytes
+}
+
+/// Reads the menu, and the clips opened to do it.
+fn read_clips(files: &[(&str, Vec<u8>)]) -> (DiscMenu, Vec<String>) {
+    let mut folder = MemoryFolder::new(files);
+    let menu = crate::read_disc_menu(&mut folder);
+    (menu, folder.clips_read())
+}
+
+#[test]
+fn a_play_item_is_judged_by_its_own_stream_table() {
+    // Three items, two distinct tables: the first two items share the one
+    // without graphics, and the last item's places them in its own clip.
+    let mut files = menu_disc();
+    files[2].1 = tabled_playlist(
+        &[
+            Item {
+                clip: "00004",
+                graphics: None,
+            },
+            Item {
+                clip: "00005",
+                graphics: None,
+            },
+            Item {
+                clip: "00002",
+                graphics: Some(None),
+            },
+        ],
+        &[],
+    );
+    files.push(("BDMV/STREAM/00004.m2ts", clip(0x1011, &[])));
+    files.push(("BDMV/STREAM/00005.m2ts", clip(0x1011, &[])));
+    let (menu, clips) = read_clips(&files);
+    assert_eq!(menu.status, DiscMenuStatus::Available);
+    assert_eq!(clips, ["bdmv/stream/00002.m2ts"]);
+}
+
+#[test]
+fn graphics_a_stream_table_places_in_a_subpath_leave_the_main_clips_unread() {
+    let items = || {
+        ["00004", "00005"].map(|clip| Item {
+            clip,
+            graphics: Some(Some(1)),
+        })
+    };
+    let mut files = menu_disc();
+    // The subpath the tables do not name is not read either.
+    files[2].1 = tabled_playlist(&items(), &["00006", "00002"]);
+    let feature = clip(0x1011, &[]).repeat(400);
+    files.push(("BDMV/STREAM/00004.m2ts", feature.clone()));
+    files.push(("BDMV/STREAM/00005.m2ts", feature));
+    files.push(("BDMV/STREAM/00006.m2ts", clip(0x1011, &[])));
+    let (menu, clips) = read_clips(&files);
+    assert_eq!(menu.status, DiscMenuStatus::Available);
+    assert_eq!(menu.pages[0].background.clip, "BDMV/STREAM/00004.M2TS");
+    assert_eq!(clips, ["bdmv/stream/00002.m2ts"]);
+    // The feature need not be there, as while a disc is still being copied.
+    files.truncate(4);
+    assert_eq!(read(&files).status, DiscMenuStatus::Available);
+    // The subpath's clip must be, and so must the subpath.
+    let mut missing = files.clone();
+    missing.truncate(3);
+    assert_eq!(read(&missing).status, DiscMenuStatus::Unreadable);
+    files[2].1 = tabled_playlist(&items(), &["00002"]);
+    assert_eq!(read(&files).status, DiscMenuStatus::Unreadable);
+}
+
+#[test]
+fn a_title_s_pop_up_menu_does_not_change_where_a_menu_s_buttons_lead() {
+    // The top menu's buttons: title 1 plays playlist 3 and then 4; title 2
+    // plays 4 alone. Playlist 4 has graphics of its own, or none.
+    let top = vec![
+        composition(&[(
+            0,
+            0,
+            vec![vec![
+                button(1, 0xffff, 0xffff, vec![jump_title(1)]),
+                button(2, 0xffff, 0xffff, vec![jump_title(2)]),
+            ]],
+        )]),
+        end(),
+    ];
+    let with = |graphics: &[Vec<u8>]| {
+        let mut files = disc(
+            index(
+                Entry::Nothing,
+                Entry::Object(0),
+                &[Entry::Object(1), Entry::Object(2)],
+            ),
+            movie_objects(&[vec![play(2)], vec![play(3), play(4)], vec![play(4)]]),
+            clip(0x1400, &top),
+        );
+        files.push(("BDMV/PLAYLIST/00003.mpls", one_clip_playlist("00003")));
+        files.push(("BDMV/STREAM/00003.m2ts", clip(0x1011, &[])));
+        files.push(("BDMV/PLAYLIST/00004.mpls", one_clip_playlist("00004")));
+        files.push(("BDMV/STREAM/00004.m2ts", clip(0x1400, graphics)));
+        read(&files)
+    };
+    let numbers = |menu: &DiscMenu, button: usize| -> Vec<Option<u32>> {
+        let targets = &menu.pages[0].buttons[button].targets;
+        targets.iter().map(|target| target.number).collect()
+    };
+    let own = |models: u8| {
+        let back = button(1, 0xffff, 0xffff, vec![jump_title(0)]);
+        [
+            modelled_composition(models, &[(0, 0, vec![vec![back]])]),
+            end(),
+        ]
+    };
+
+    let without = with(&[]);
+    assert_eq!(without.pages.len(), 1);
+    assert_eq!(numbers(&without, 0), [Some(3), Some(4)]);
+    assert_eq!(numbers(&without, 1), [Some(4)]);
+
+    let pop_up = with(&own(0xc0));
+    assert_eq!(
+        pop_up.pages.iter().map(|p| p.pop_up).collect::<Vec<_>>(),
+        [false, true]
+    );
+    assert_eq!(pop_up.pages[1].playlist, Some(4));
+    assert_eq!(pop_up.pages[0], without.pages[0]);
+
+    // Pages always on show make the playlist a menu, where a run ends.
+    let menu = with(&own(0x80));
+    assert!(menu.pages.iter().all(|page| !page.pop_up));
+    assert_eq!(numbers(&menu, 0), [Some(3)]);
+    assert_eq!(numbers(&menu, 1), [Some(4)]);
 }
