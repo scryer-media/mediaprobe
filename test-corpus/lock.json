@@ -1,14 +1,14 @@
 {
-  "base_url": "https://pub-0ecff0fd8707413d8048adc99c726e1c.r2.dev",
+  "base_url": "https://mediaprobe.cdn.scryer-media.dev",
   "certificate_identity": "https://github.com/scryer-media/mediaprobe/.github/workflows/test-corpus-publish.yml@refs/heads/main",
   "certificate_oidc_issuer": "https://token.actions.githubusercontent.com",
   "manifest": {
     "blake3": "88e0072bce5e0899566ff89a5f5833fdd6d8fcea37c6c0802c3fa3dec459c09d",
-    "url": "https://pub-0ecff0fd8707413d8048adc99c726e1c.r2.dev/test-corpus/manifests/blake3/88e0072bce5e0899566ff89a5f5833fdd6d8fcea37c6c0802c3fa3dec459c09d.json"
+    "url": "https://mediaprobe.cdn.scryer-media.dev/test-corpus/manifests/blake3/88e0072bce5e0899566ff89a5f5833fdd6d8fcea37c6c0802c3fa3dec459c09d.json"
   },
   "provenance": {
     "blake3": "328f519040be1876d7c529bf631832da471ff56069724e9aa06527d67788ec70",
-    "url": "https://pub-0ecff0fd8707413d8048adc99c726e1c.r2.dev/test-corpus/manifests/blake3/88e0072bce5e0899566ff89a5f5833fdd6d8fcea37c6c0802c3fa3dec459c09d.provenance.json"
+    "url": "https://mediaprobe.cdn.scryer-media.dev/test-corpus/manifests/blake3/88e0072bce5e0899566ff89a5f5833fdd6d8fcea37c6c0802c3fa3dec459c09d.provenance.json"
   },
   "published_from": {
     "commit": "b8b76206aa2ab052308d5434f57cbb558f60087a",
@@ -16,6 +16,6 @@
   },
   "schema_version": 1,
   "signature": {
-    "bundle_url": "https://pub-0ecff0fd8707413d8048adc99c726e1c.r2.dev/test-corpus/manifests/blake3/88e0072bce5e0899566ff89a5f5833fdd6d8fcea37c6c0802c3fa3dec459c09d.json.sigstore.json"
+    "bundle_url": "https://mediaprobe.cdn.scryer-media.dev/test-corpus/manifests/blake3/88e0072bce5e0899566ff89a5f5833fdd6d8fcea37c6c0802c3fa3dec459c09d.json.sigstore.json"
   }
 }
