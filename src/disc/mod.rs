@@ -2,6 +2,7 @@
 
 mod clip_info;
 mod cpi;
+mod dvd_command;
 #[cfg(test)]
 mod fixtures;
 mod folder;

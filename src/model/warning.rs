@@ -190,7 +190,8 @@ warning_codes! {
     DVD_PGC_STREAMS_DIFFER = "dvd_pgc_streams_differ";
     /// A DVD program chain is interactive.
     DVD_INTERACTIVE_PGC = "dvd_interactive_pgc";
-    /// A DVD program chain carries navigation commands.
+    /// A DVD program chain carries navigation commands that can change which
+    /// of its cells play, or that always leave it before they do.
     DVD_PGC_COMMANDS = "dvd_pgc_commands";
     /// A DVD title uses interleaved angle blocks.
     DVD_INTERLEAVED_ANGLE = "dvd_interleaved_angle";

@@ -1067,6 +1067,252 @@ fn dvd_commands_that_can_change_which_cells_play_hold_the_title() {
     }
 }
 
+/// "When general register 1 >= general register 2, call video manager menu
+/// chain 2, resuming at cell 1."
+const GUARD: [u8; 8] = [0x30, 0x48, 0, 2, 1, 0xc0, 1, 2];
+
+fn guard_comparison() -> crate::DvdComparison {
+    crate::DvdComparison::new(
+        crate::DvdRegister::General(1),
+        crate::DvdCompareOperator::GreaterOrEqual,
+        crate::DvdOperand::Register(crate::DvdRegister::General(2)),
+    )
+}
+
+/// The one title of [`dvd_navigation`], with chain 2 of its set belonging to
+/// title `owner`, and these pre-commands.
+fn dvd_guarded_title(owner: u8, pre: &[[u8; 8]]) -> DiscTitle {
+    let (vmg, mut vts) = dvd_navigation();
+    // Two chains: the title's moves up to make room for the second entry.
+    let mut chain = vts[4112..4112 + 312].to_vec();
+    be16(&mut chain, 228, 312);
+    chain.extend((pre.len() as u16).to_be_bytes());
+    chain.extend([0; 6]);
+    chain.extend(pre.concat());
+    let second = 24 + chain.len();
+    vts.resize(4096 + second + 236, 0);
+    be16(&mut vts, 4096, 2);
+    be32(&mut vts, 4100, (second + 236 - 1) as u32);
+    vts[4104] = 0x81;
+    be32(&mut vts, 4108, 24);
+    vts[4112..4120].fill(0);
+    vts[4112] = owner;
+    be32(&mut vts, 4116, second as u32);
+    vts[4120..4096 + second].copy_from_slice(&chain);
+    vts[4096 + second..].fill(0);
+    dvd_chained_title(&vmg, &vts).0
+}
+
+#[test]
+fn a_dvd_title_behind_a_conditional_call_keeps_its_cells_and_names_the_guard() {
+    let (vmg, mut vts) = dvd_navigation();
+    let set_register = [0x71, 0, 0, 3, 0, 0, 0, 0];
+    dvd_command_table(&mut vts, &[GUARD, set_register], &[MENU], &[]);
+    let bytes = iso(&[
+        ("VIDEO_TS/VIDEO_TS.IFO", vmg),
+        ("VIDEO_TS/VTS_01_0.IFO", vts),
+        ("VIDEO_TS/VTS_01_1.VOB", dvd_cell_payload().repeat(3)),
+    ]);
+    let analysis = inspect(
+        &mut Cursor::new(bytes),
+        Default::default(),
+        ProbeDepth::Full,
+    )
+    .unwrap();
+    assert_eq!(
+        analysis.report.status,
+        ProbeStatus::Complete,
+        "{:?}",
+        analysis.report
+    );
+    let title = &analysis.disc.as_ref().unwrap().titles[0];
+    assert_eq!(dvd_chained_sectors(title), [(1, 1), (2, 2)]);
+    assert_eq!(title.duration_seconds, Some(5.0));
+    assert_eq!(title.chapters.len(), 2);
+    assert_eq!(
+        title.dvd_entry_guards,
+        [crate::DvdEntryGuard::new(
+            crate::DvdBranchKind::Call,
+            crate::DvdBranchTarget::ManagerChain { chain: 2 },
+            guard_comparison(),
+            Some(1),
+        )]
+    );
+    let stored = serde_json::to_string(title).unwrap();
+    assert_eq!(&serde_json::from_str::<DiscTitle>(&stored).unwrap(), title);
+}
+
+#[test]
+fn a_conditional_branch_before_the_cells_is_a_guard_only_when_it_leaves_the_title() {
+    use crate::{DvdBranchKind as Kind, DvdBranchTarget as Target};
+    for (command, kind, target) in [
+        ([0x30, 0x41, 0, 0, 0, 0, 1, 2], Kind::Jump, Target::Exit),
+        (
+            [0x30, 0x42, 0, 0, 0, 2, 1, 2],
+            Kind::Jump,
+            Target::Title { title: 2 },
+        ),
+        (
+            [0x30, 0x43, 0, 0, 0, 2, 1, 2],
+            Kind::Jump,
+            Target::TitleSetTitle { title: 2 },
+        ),
+        (
+            [0x30, 0x45, 0, 3, 0, 2, 1, 2],
+            Kind::Jump,
+            Target::TitleSetChapter {
+                title: 2,
+                chapter: 3,
+            },
+        ),
+        (
+            [0x30, 0x46, 0, 0, 0, 0x42, 1, 2],
+            Kind::Jump,
+            Target::ManagerMenu { menu: 2 },
+        ),
+        (
+            [0x30, 0x46, 0, 1, 1, 0x83, 1, 2],
+            Kind::Jump,
+            Target::TitleSetMenu {
+                title_set: Some(1),
+                menu: 3,
+            },
+        ),
+        // A link compares the registers in its third and fifth bytes.
+        (
+            [0x20, 0x44, 0, 1, 0, 2, 0, 2],
+            Kind::Link,
+            Target::TitleSetChain { chain: 2 },
+        ),
+    ] {
+        let title = dvd_guarded_title(0x82, &[command]);
+        assert_eq!(
+            title.report.status,
+            ProbeStatus::Incomplete,
+            "{command:?} {:?}",
+            title.report
+        );
+        assert_eq!(dvd_chained_sectors(&title), [(1, 1), (2, 2)]);
+        assert_eq!(
+            title.dvd_entry_guards,
+            [crate::DvdEntryGuard::new(
+                kind,
+                target,
+                guard_comparison(),
+                None
+            )],
+            "{command:?}"
+        );
+    }
+
+    let link_chain = [0x20, 0x44, 0, 1, 0, 2, 0, 2];
+    for (owner, command) in [
+        // Unconditional, or a comparison that always holds.
+        (0x82, [0x30, 8, 0, 2, 1, 0xc0, 0, 0]),
+        (0x82, [0x30, 0x48, 0, 2, 1, 0xc0, 1, 1]),
+        (0x82, [0x20, 4, 0, 0, 0, 0, 0, 2]),
+        (0x82, [0x20, 0xc4, 0, 1, 0, 0, 0, 2]),
+        // Back into the title: by disc number, by set number, by chapter.
+        (0x82, [0x30, 0x42, 0, 0, 0, 1, 1, 2]),
+        (0x82, [0x30, 0x43, 0, 0, 0, 1, 1, 2]),
+        (0x82, [0x30, 0x45, 0, 2, 0, 1, 1, 2]),
+        // Within the chain: next cell, chapter, program, cell.
+        (0x82, [0x20, 0x41, 0, 1, 0, 2, 0, 2]),
+        (0x82, [0x20, 0x45, 0, 1, 0, 2, 0, 2]),
+        (0x82, [0x20, 0x46, 0, 1, 0, 2, 0, 2]),
+        (0x82, [0x20, 0x47, 0, 1, 0, 2, 0, 2]),
+        // To the title's own chain, one the set does not list, one of the
+        // same title, and one that states no title.
+        (0x82, [0x20, 0x44, 0, 1, 0, 2, 0, 1]),
+        (0x82, [0x20, 0x44, 0, 1, 0, 2, 0, 3]),
+        (0x81, link_chain),
+        (0, link_chain),
+    ] {
+        let title = dvd_guarded_title(owner, &[GUARD, command]);
+        assert_eq!(
+            title.report.status,
+            ProbeStatus::Unsupported,
+            "{owner:#x} {command:?}"
+        );
+        assert_eq!(title.report.warnings[0].code, warning::DVD_PGC_COMMANDS);
+        assert!(title.dvd_entry_guards.is_empty());
+    }
+}
+
+#[test]
+fn a_conditional_branch_between_a_dvd_titles_chains_holds_the_title() {
+    for (chain, held) in [(0, false), (1, true)] {
+        let (vmg, mut vts) = dvd_chains(&[&[1], &[2]], &[(1, 1), (2, 1)]);
+        let at = dvd_chain_at(2, chain);
+        be16(&mut vts, at + 228, 300);
+        be16(&mut vts, at + 300, 1);
+        vts[at + 308..at + 316].copy_from_slice(&GUARD);
+        let (title, _) = dvd_chained_title(&vmg, &vts);
+        assert_eq!(title.report.status == ProbeStatus::Unsupported, held);
+        assert_eq!(title.dvd_entry_guards.len(), usize::from(!held));
+    }
+}
+
+#[test]
+fn a_dvd_title_that_plays_two_guarded_titles_cells_keeps_its_own_list() {
+    // Three titles of one chain each; the third plays the cells of the first
+    // two and has no guard.
+    let (mut vmg, mut vts) = dvd_chains(&[&[1, 2], &[3], &[1, 2, 3]], &[(1, 1)]);
+    be16(&mut vmg, 2048, 3);
+    be32(&mut vmg, 2052, 7 + 3 * 12);
+    be16(&mut vts, 2048, 3);
+    be32(&mut vts, 2052, 7 + 3 * 8);
+    for index in 0..3 {
+        let title = index as u8 + 1;
+        let entry = &mut vmg[2056 + index * 12..2068 + index * 12];
+        entry.fill(0);
+        entry[1] = 1;
+        entry[3] = 1;
+        entry[6] = 1;
+        entry[7] = title;
+        be32(&mut vts, 2056 + index * 4, 20 + index as u32 * 4);
+        be16(&mut vts, 2068 + index * 4, u16::from(title));
+        be16(&mut vts, 2070 + index * 4, 1);
+        vts[4104 + index * 8] = 0x80 | title;
+        let at = dvd_chain_at(3, index);
+        be16(&mut vts, at + 0x9c, 0);
+        if index < 2 {
+            be16(&mut vts, at + 228, 312);
+            be16(&mut vts, at + 312, 1);
+            vts[at + 320..at + 328].copy_from_slice(&GUARD);
+        }
+    }
+    let all = dvd_chain_at(3, 2);
+    for cell in 0..3 {
+        for field in [8, 16, 20] {
+            be32(&mut vts, all + 240 + cell * 24 + field, cell as u32);
+        }
+    }
+    let titles: Vec<DiscTitle> = navigation::dvd_titles(&vmg)
+        .unwrap()
+        .iter()
+        .map(|reference| navigation::dvd_title(&vts, reference).unwrap().0)
+        .collect();
+    assert!(
+        titles
+            .iter()
+            .all(|title| title.report.status == ProbeStatus::Incomplete)
+    );
+    assert_eq!(dvd_chained_sectors(&titles[0]), [(0, 0), (1, 1)]);
+    assert_eq!(dvd_chained_sectors(&titles[1]), [(2, 2)]);
+    assert_eq!(
+        dvd_chained_sectors(&titles[2]),
+        [&titles[0], &titles[1]].map(dvd_chained_sectors).concat()
+    );
+    assert_eq!(
+        titles
+            .iter()
+            .map(|title| title.dvd_entry_guards.len())
+            .collect::<Vec<_>>(),
+        [1, 1, 0]
+    );
+}
+
 #[test]
 fn dvd_navigation_rejects_cross_section_references_and_command_overflow() {
     let (vmg, original) = dvd_navigation();
