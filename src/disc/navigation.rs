@@ -3,9 +3,11 @@ use std::collections::{HashMap, HashSet};
 use crate::{
     Chapter, DiscExtensionEntry, DiscIndex, DiscIndexEntry, DiscMovieObject, DiscPlayItem,
     DiscSegment, DiscStreamTable, DiscSubpath, DiscTableStream, DiscTitle, DiscTitlePart,
-    ProbeReport, ProbeStatus, ProbeWarning, StreamKind,
+    DvdBranchKind, DvdBranchTarget, DvdComparison, DvdEntryGuard, ProbeReport, ProbeStatus,
+    ProbeWarning, StreamKind,
 };
 
+use super::dvd_command::{DvdCommand, Link, Operation, SystemSetting, always_holds};
 use super::hdmv::Command;
 use super::image::ImageError;
 use crate::warning;
@@ -624,6 +626,8 @@ pub(super) fn movie_object_commands(data: &[u8]) -> Result<Vec<Vec<Command>>> {
 #[derive(Debug)]
 pub(super) struct DvdReference {
     pub id: String,
+    /// The title's number on the disc, from 1.
+    pub number: u8,
     pub set: u8,
     pub title: u8,
     pub angles: u8,
@@ -655,6 +659,8 @@ pub(super) fn dvd_titles(data: &[u8]) -> Result<Vec<DvdReference>> {
             }
             Ok(DvdReference {
                 id: (index + 1).to_string(),
+                number: u8::try_from(index + 1)
+                    .map_err(|_| ImageError::Malformed("DVD title count"))?,
                 set: title[6],
                 title: title[7],
                 angles: title[1],
@@ -725,8 +731,8 @@ fn dvd_chain<'a>(
 /// several program chains is one title when its structure alone gives the
 /// play order: each chain's next link names the chain the following parts
 /// are in, the last links to none of them, no chain is entered twice, no
-/// command can leave or reorder the cells, there are no angles, and the
-/// chains share their streams and palette. The first chain plays from the
+/// command can reorder the cells or cut them short, there are no angles, and
+/// the chains share their streams and palette. The first chain plays from the
 /// first part's program, each later one from its first program. Anything
 /// else is held with its warning code and lists no cells.
 pub(super) fn dvd_title(
@@ -847,6 +853,13 @@ pub(super) fn dvd_title(
     let mut duration = 0.0;
     let mut selected = Vec::new();
     let mut commands_held = false;
+    let mut guards = Vec::new();
+    let entry = DvdEntry {
+        reference,
+        chains: &named,
+        table,
+        chain_count: pgc_count,
+    };
     for (position, ((_, run), pgc)) in runs.iter().zip(&chains).enumerate() {
         let pgc = *pgc;
         let parts = &parts[run.start * 4..run.end * 4];
@@ -913,19 +926,25 @@ pub(super) fn dvd_title(
             let commands = bounded(pgc, command_at, 8 + count * 8)?;
             regions.push((command_at, commands.len()));
             let commands = commands[8..].as_chunks::<8>().0;
-            // A chain the title links on from may not leave the title after
-            // its cells either: its post-commands are judged as a pre block.
+            let pre_block = if position == 0 {
+                DvdCommandBlock::Entry(&entry)
+            } else {
+                DvdCommandBlock::Between
+            };
             let post_block = if position + 1 == runs.len() {
                 DvdCommandBlock::Post
             } else {
-                DvdCommandBlock::Pre
+                DvdCommandBlock::Between
             };
-            if !dvd_commands_keep_cells(&commands[..pre], DvdCommandBlock::Pre)
-                || !dvd_commands_keep_cells(&commands[pre..pre + post], post_block)
-                || commands[pre + post..]
+            let entry_guards = dvd_commands_keep_cells(&commands[..pre], pre_block);
+            if let Some(found) = entry_guards
+                && dvd_commands_keep_cells(&commands[pre..pre + post], post_block).is_some()
+                && commands[pre + post..]
                     .iter()
-                    .any(|command| *command != [0; 8])
+                    .all(|command| *command == [0; 8])
             {
+                guards.extend(found);
+            } else {
                 title.report.status = ProbeStatus::Unsupported;
                 if !commands_held {
                     commands_held = true;
@@ -1057,6 +1076,9 @@ pub(super) fn dvd_title(
             });
         }
     }
+    if title.report.status != ProbeStatus::Unsupported {
+        title.dvd_entry_guards = guards;
+    }
     // The chains share their streams and palette (checked above).
     let pgc = first;
     title.duration_seconds = Some(duration);
@@ -1078,49 +1100,128 @@ pub(super) fn dvd_title(
     Ok((title, selected))
 }
 
-/// Where a program chain's commands run: before its first cell or after its
-/// last.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DvdCommandBlock {
-    Pre,
+/// Where a program chain's commands run.
+#[derive(Clone, Copy)]
+enum DvdCommandBlock<'a> {
+    /// Before the title's first cell.
+    Entry(&'a DvdEntry<'a>),
+    /// Between two of the title's chains.
+    Between,
+    /// After the title's last cell.
     Post,
 }
 
-/// Whether `commands` leave the chain's cells and their order as authored:
-/// every command is decoded and none can link within the chain or to another
-/// one. Register sets, stream selection, no-ops, breaks and forward gotos
-/// inside the block are kept in either block; a jump or call that leaves the
-/// title (exit, another title, a menu) only after the cells have played. No
-/// condition is evaluated: each command is judged as if it runs.
-fn dvd_commands_keep_cells(commands: &[[u8; 8]], block: DvdCommandBlock) -> bool {
-    commands.iter().enumerate().all(|(at, command)| {
-        let line = at + 1;
-        let link = command[7] & 0x1f;
-        match command[0] >> 5 {
-            // Special: no-op, goto a later line of this block, break.
-            0 => match command[1] & 0x0f {
-                0 | 2 => true,
-                1 => (line + 1..=commands.len()).contains(&usize::from(command[7])),
-                _ => false,
-            },
-            // Jump and call: exit (1), title (2), title of this set (3), part
-            // of a title of this set (5), system space (6), call system
-            // space (8). Links (bit 60 clear) are held.
-            1 => {
-                block == DvdCommandBlock::Post
-                    && command[0] & 0x10 != 0
-                    && matches!(command[1] & 0x0f, 1 | 2 | 3 | 5 | 6 | 8)
+/// What tells a branch out of a title from one that stays in it.
+struct DvdEntry<'a> {
+    reference: &'a DvdReference,
+    /// The title's program chains.
+    chains: &'a std::collections::BTreeSet<u16>,
+    /// The title set's program chain table.
+    table: &'a [u8],
+    chain_count: usize,
+}
+
+impl DvdEntry<'_> {
+    /// Whether `target` is certain to be outside the title. A chain is when
+    /// the title set's table says it belongs to another title.
+    fn leaves(&self, target: DvdBranchTarget) -> bool {
+        match target {
+            DvdBranchTarget::Exit
+            | DvdBranchTarget::FirstPlay
+            | DvdBranchTarget::ManagerMenu { .. }
+            | DvdBranchTarget::ManagerChain { .. }
+            | DvdBranchTarget::TitleSetMenu { .. } => true,
+            DvdBranchTarget::Title { title } => title != self.reference.number,
+            DvdBranchTarget::TitleSetTitle { title }
+            | DvdBranchTarget::TitleSetChapter { title, .. } => title != self.reference.title,
+            DvdBranchTarget::TitleSetChain { chain } => {
+                let owner = usize::from(chain)
+                    .checked_sub(1)
+                    .filter(|index| *index < self.chain_count)
+                    .and_then(|index| self.table.get(8 + index * 8))
+                    .map(|entry| entry & 0x7f);
+                !self.chains.contains(&chain)
+                    && owner.is_some_and(|title| title != 0 && title != self.reference.title)
             }
-            // System set: stream (1), navigation timer (2), register mode (3)
-            // and button (6), each without a link.
-            2 => matches!(command[0] & 0x0f, 1 | 3 | 6) && link == 0,
-            // Set, with a link only when bits 51..48 say so.
-            3 => command[1] & 0x0f == 0,
-            // Set and compare, whose link subinstruction always runs.
-            4..=6 => link == 0,
-            _ => false,
         }
-    })
+    }
+
+    /// The guard a branch before the title's first cell is; `None` when it
+    /// always runs or may stay in the title.
+    fn guard(
+        &self,
+        kind: DvdBranchKind,
+        target: DvdBranchTarget,
+        comparison: Option<DvdComparison>,
+        resume_cell: Option<u8>,
+    ) -> Option<DvdEntryGuard> {
+        let comparison = comparison.filter(|comparison| !always_holds(comparison))?;
+        self.leaves(target)
+            .then(|| DvdEntryGuard::new(kind, target, comparison, resume_cell))
+    }
+}
+
+/// The entry guards among `commands` when they leave the title's cells and
+/// their order as authored; `None` when they may not. Register sets, stream
+/// selection, no-ops, breaks and forward gotos inside the block are kept in
+/// any block. A jump or call is kept after the last cell, which has played by
+/// then. Before the first cell, a jump, call or chain link is kept as a guard
+/// when it is conditional and leaves the title: it can only keep the title
+/// from starting. Between two chains the same command would cut the title
+/// short, so none is kept there. Every other link is held in any block. No
+/// condition is evaluated, and one guard is judged apart from the next.
+fn dvd_commands_keep_cells(
+    commands: &[[u8; 8]],
+    block: DvdCommandBlock<'_>,
+) -> Option<Vec<DvdEntryGuard>> {
+    let mut guards = Vec::new();
+    for (at, bytes) in commands.iter().enumerate() {
+        let kept = match DvdCommand::decode(bytes).operation {
+            Operation::Nothing | Operation::Break => true,
+            // Lines count from 1, so the next one is two past the index.
+            Operation::Goto(line) => (at + 2..=commands.len()).contains(&usize::from(line)),
+            Operation::Jump {
+                kind,
+                target,
+                resume_cell,
+                comparison,
+            } => match block {
+                DvdCommandBlock::Entry(entry) => {
+                    guards.push(entry.guard(kind, target, comparison, resume_cell)?);
+                    true
+                }
+                DvdCommandBlock::Between => false,
+                DvdCommandBlock::Post => true,
+            },
+            Operation::Link {
+                link: Link::Chain(chain),
+                comparison,
+            } => match block {
+                DvdCommandBlock::Entry(entry) => {
+                    let target = DvdBranchTarget::TitleSetChain { chain };
+                    guards.push(entry.guard(DvdBranchKind::Link, target, comparison, None)?);
+                    true
+                }
+                DvdCommandBlock::Between | DvdCommandBlock::Post => false,
+            },
+            Operation::Link { .. } | Operation::Unknown => false,
+            // A timer leaves the title while its cells play. Link bits
+            // without a link are not a form this reads.
+            Operation::SetSystem { setting, link } => {
+                matches!(
+                    setting,
+                    SystemSetting::Streams | SystemSetting::RegisterMode | SystemSetting::Button
+                ) && link == Link::None
+                    && bytes[7] & 0x1f == 0
+            }
+            Operation::Set(link) => link == Link::None,
+            Operation::SetAndLink(link) => link == Link::Stay,
+        };
+        if !kept {
+            return None;
+        }
+    }
+    Some(guards)
 }
 
 fn dvd_streams(data: &[u8], pgc: &[u8]) -> Result<Vec<crate::StreamDetail>> {

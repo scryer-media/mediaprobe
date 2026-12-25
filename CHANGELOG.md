@@ -3,6 +3,22 @@
 All notable changes to this project are documented in this file. Each heading
 is a released version.
 
+## 0.6.0 - 2026-12-24
+
+- Breaking: `DiscTitle` gains `dvd_entry_guards`. Code that builds the struct
+  with a literal must set the new field or end the literal with
+  `..Default::default()`.
+- A DVD title whose pre-commands leave it only when a comparison holds, such
+  as a check that the disc's first play has run, is no longer held with
+  `dvd_pgc_commands`. Its cells, chapters and duration are listed, and
+  `dvd_entry_guards` names each such command as a `DvdEntryGuard`: whether it
+  jumps, calls or links, where it leads, the comparison it makes and the cell
+  a call resumes at. A title is still held when the command always runs,
+  leads back into the title, or stands before a later program chain of the
+  title.
+- `ANALYSIS_REVISION` is 5, so stored analyses from earlier versions are
+  recognized as out of date.
+
 ## 0.5.0 - 2026-12-22
 
 - Breaking: `DiscSegment` gains `dvd_cell`, and `DiscTitle` gains

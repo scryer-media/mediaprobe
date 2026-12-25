@@ -768,6 +768,7 @@ fn the_menu_language_unit_is_the_callers_when_listed_and_else_the_first() {
 /// Title `title` of title set 1.
 fn reference(title: u8) -> DvdReference {
     DvdReference {
+        number: title,
         id: title.to_string(),
         set: 1,
         title,

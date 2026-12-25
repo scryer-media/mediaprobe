@@ -40,11 +40,7 @@
 //!   half the four contrasts, pixel value `v` in nibble `v` of each, as the
 //!   subpicture's own colour and contrast commands lay them out
 //!   (ffmpeg `decode_dvd_subtitles`).
-//! - Commands are decoded as libdvdnav's `vmEval_CMD` reads them
-//!   (`decoder.c`): the command type in the top three bits, a jump or link
-//!   by bit 60, the link and jump operands of `eval_link_instruction`,
-//!   `eval_jump_instruction` and `eval_link_subins`, and the link subset
-//!   codes of `link_cmd_t` (`decoder.h`). A chain's pre-commands are its
+//! - Commands are decoded by [`DvdCommand`]. A chain's pre-commands are its
 //!   `pgc_command_tbl_t` at `command_tbl_offset` (0xe4), whose `Goto` line
 //!   counts from 1 (`ifoRead_PGC_COMMAND_TBL`, `vmEval_CMD`).
 
@@ -54,12 +50,14 @@ use std::io::{Read, Seek, SeekFrom};
 
 use super::{MENU_BYTES, PAGE_LIMIT, Result, Unreadable, charge, status};
 use crate::container::ps;
+use crate::disc::dvd_command::{DvdCommand, Link, Operation};
 use crate::disc::image::Image;
 use crate::disc::navigation::{self, DvdReference, u16be, u32be};
 use crate::source::{ExtentSource, MediaSource};
 use crate::{
-    DiscMenu, DiscMenuStatus, MenuBackground, MenuButton, MenuColours, MenuHighlight, MenuPage,
-    MenuProgramChain, MenuRect, MenuSubpicture, MenuTarget, MenuTargetKind,
+    DiscMenu, DiscMenuStatus, DvdBranchTarget, MenuBackground, MenuButton, MenuColours,
+    MenuHighlight, MenuPage, MenuProgramChain, MenuRect, MenuSubpicture, MenuTarget,
+    MenuTargetKind,
 };
 
 /// Links through command-only chains followed for one button.
@@ -611,85 +609,58 @@ struct Resolver<'a> {
 impl Resolver<'_> {
     /// What `command`, a button's command in `chain` of `domain`, leads to.
     fn target(&self, command: &[u8; 8], domain: &Domain, chain: &Chain) -> Option<MenuTarget> {
-        let kind = command[0] >> 5;
-        let sub = command[1] & 0x0f;
-        match kind {
-            1 => {
-                let computed = (command[1] >> 4) & 7 != 0;
-                let target = if command[0] & 0x10 != 0 {
-                    self.jump(command, sub, domain)
-                } else {
-                    self.link(command, sub, domain, chain)
-                };
-                target.map(|target| MenuTarget {
-                    computed: target.computed || computed,
-                    ..target
-                })
-            }
-            // A link after a system or register setting, with or without a
-            // comparison: the full link field.
-            2 | 3 => self.link(command, sub, domain, chain).map(computed),
-            // A comparison or setting and then a link subset.
-            4..=6 => self.link(command, 1, domain, chain).map(computed),
-            _ => None,
-        }
+        let command = DvdCommand::decode(command);
+        let target = match command.operation {
+            Operation::Jump { target, .. } => self.jump(target, domain),
+            Operation::Link { link, .. } => self.link(link, domain, chain),
+            // A link after a setting, with or without a comparison.
+            Operation::SetSystem { link, .. }
+            | Operation::Set(link)
+            | Operation::SetAndLink(link) => self.link(link, domain, chain).map(computed),
+            Operation::Nothing | Operation::Goto(_) | Operation::Break | Operation::Unknown => None,
+        };
+        target.map(|target| MenuTarget {
+            computed: target.computed || command.conditional,
+            ..target
+        })
     }
 
-    fn jump(&self, command: &[u8; 8], sub: u8, domain: &Domain) -> Option<MenuTarget> {
-        let title = command[5] & 0x7f;
-        match sub {
-            // JumpTT
-            2 => Some(target(MenuTargetKind::Title, Some(u32::from(title)))),
-            // JumpVTS_TT
-            3 => Some(target(MenuTargetKind::Title, self.title(domain.set, title))),
-            // JumpVTS_PTT
-            5 => Some(MenuTarget {
-                chapter: Some(u32::from(command[2] & 3) << 8 | u32::from(command[3])),
+    fn jump(&self, branch: DvdBranchTarget, domain: &Domain) -> Option<MenuTarget> {
+        match branch {
+            DvdBranchTarget::Exit => None,
+            DvdBranchTarget::FirstPlay => Some(target(MenuTargetKind::Title, Some(FIRST_PLAY))),
+            DvdBranchTarget::Title { title } => {
+                Some(target(MenuTargetKind::Title, Some(u32::from(title))))
+            }
+            DvdBranchTarget::TitleSetTitle { title } => {
+                Some(target(MenuTargetKind::Title, self.title(domain.set, title)))
+            }
+            DvdBranchTarget::TitleSetChapter { title, chapter } => Some(MenuTarget {
+                chapter: Some(u32::from(chapter)),
                 ..target(MenuTargetKind::Chapter, self.title(domain.set, title))
             }),
-            // JumpSS, CallSS
-            6 | 8 => Some(match command[5] >> 6 {
-                0 => target(MenuTargetKind::Title, Some(FIRST_PLAY)),
-                1 => self.menu(0, command[5] & 0x0f),
-                2 => {
-                    let set = match (sub, command[4]) {
-                        (8, _) | (_, 0) => domain.set,
-                        (_, set) => set,
-                    };
-                    self.menu(set, command[5] & 0x0f)
-                }
-                _ => self.chain(0, u16::from(command[2] & 0x7f) << 8 | u16::from(command[3])),
-            }),
-            _ => None,
+            DvdBranchTarget::ManagerMenu { menu } => Some(self.menu(0, menu)),
+            DvdBranchTarget::ManagerChain { chain } => Some(self.chain(0, chain)),
+            DvdBranchTarget::TitleSetMenu { title_set, menu } => {
+                Some(self.menu(title_set.unwrap_or(domain.set), menu))
+            }
+            DvdBranchTarget::TitleSetChain { chain } => Some(self.chain(domain.set, chain)),
         }
     }
 
-    fn link(
-        &self,
-        command: &[u8; 8],
-        sub: u8,
-        domain: &Domain,
-        chain: &Chain,
-    ) -> Option<MenuTarget> {
-        match sub {
-            // LinkSubset: only a link out of the chain leads anywhere new.
-            1 => match command[7] & 0x1f {
-                10 => self.neighbour(domain.set, chain.next),
-                11 => self.neighbour(domain.set, chain.previous),
-                12 => self.neighbour(domain.set, chain.up),
-                // Resume the title playback was in.
-                16 => Some(MenuTarget {
-                    computed: true,
-                    ..target(MenuTargetKind::Title, None)
-                }),
-                _ => None,
-            },
-            // LinkPGCN
-            4 => Some(self.chain(
-                domain.set,
-                u16::from(command[6] & 0x7f) << 8 | u16::from(command[7]),
-            )),
-            _ => None,
+    fn link(&self, link: Link, domain: &Domain, chain: &Chain) -> Option<MenuTarget> {
+        // Only a link out of the chain leads anywhere new.
+        match link {
+            Link::NextChain => self.neighbour(domain.set, chain.next),
+            Link::PreviousChain => self.neighbour(domain.set, chain.previous),
+            Link::UpChain => self.neighbour(domain.set, chain.up),
+            // Resume the title playback was in.
+            Link::Resume => Some(MenuTarget {
+                computed: true,
+                ..target(MenuTargetKind::Title, None)
+            }),
+            Link::Chain(number) => Some(self.chain(domain.set, number)),
+            Link::None | Link::Stay | Link::Within => None,
         }
     }
 
@@ -770,17 +741,14 @@ impl Resolver<'_> {
                 break;
             };
             line += 1;
-            let conditional = (command[1] >> 4) & 7 != 0;
-            if command[0] >> 5 == 0 {
-                // Special commands: a Goto moves to its line, a Break ends
-                // the commands; a conditional one may or may not.
-                match (command[1] & 0x0f, conditional) {
-                    (1, false) => line = usize::from(command[7]).saturating_sub(1),
-                    (2, false) => break,
-                    (1 | 2, true) => compared = true,
-                    _ => {}
-                }
-                continue;
+            // A Goto moves to its line, a Break ends the commands; a
+            // conditional one may or may not.
+            let decoded = DvdCommand::decode(command);
+            match (decoded.operation, decoded.conditional) {
+                (Operation::Goto(to), false) => line = usize::from(to).saturating_sub(1),
+                (Operation::Break, false) => break,
+                (Operation::Goto(_) | Operation::Break, true) => compared = true,
+                _ => {}
             }
             if let Some(target) = self.target(command, domain, chain) {
                 found = Some(MenuTarget {

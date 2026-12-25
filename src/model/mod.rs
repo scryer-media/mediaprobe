@@ -37,12 +37,17 @@ use serde::{Deserialize, Serialize};
 
 pub mod caption;
 mod codec;
+mod dvd;
 pub mod formats;
 mod menu;
 mod picture;
 pub mod warning;
 
 pub use codec::Codec;
+pub use dvd::{
+    DvdBranchKind, DvdBranchTarget, DvdCompareOperator, DvdComparison, DvdEntryGuard, DvdOperand,
+    DvdRegister,
+};
 pub use menu::{
     DiscMenu, DiscMenuStatus, MenuBackground, MenuButton, MenuColours, MenuHighlight, MenuImage,
     MenuPage, MenuProgramChain, MenuRect, MenuSubpicture, MenuTarget, MenuTargetKind,
@@ -52,7 +57,7 @@ pub use picture::{ChromaLocation, ChromaSubsampling, HdrFormat, ParseLabelError}
 /// The version of the analysis rules that produced a record. Bumped whenever
 /// the same file would be described differently, so stored records written
 /// by an older version can be recognized and refreshed.
-pub const ANALYSIS_REVISION: u32 = STREAM_INVENTORY_REVISION;
+pub const ANALYSIS_REVISION: u32 = DVD_ENTRY_GUARD_REVISION;
 
 /// The first revision whose primary audio summary follows the authored default
 /// track rather than the highest channel count or codec rank.
@@ -69,7 +74,12 @@ const DOLBY_VISION_RECORD_REVISION: u32 = 3;
 /// types by their registration descriptors, records each stream's container
 /// position and id source, and skips non-video codecs when choosing the
 /// primary video.
+#[cfg(test)]
 const STREAM_INVENTORY_REVISION: u32 = 4;
+
+/// The first revision that lists a DVD title whose pre-commands leave it only
+/// when a comparison holds, and names those commands.
+const DVD_ENTRY_GUARD_REVISION: u32 = 5;
 
 /// Where a fact came from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1185,6 +1195,12 @@ pub struct DiscTitle {
     /// lists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub part_of: Option<DiscTitlePart>,
+    /// The conditional commands that can keep a DVD title from starting, in
+    /// the order it runs them before its first cell. They change neither the
+    /// cells the title plays nor their order. Empty when it has none, when
+    /// its report says it is unsupported, and for other disc formats.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dvd_entry_guards: Vec<DvdEntryGuard>,
 }
 
 /// Where a title made from one play item of a Blu-ray playlist comes from.
