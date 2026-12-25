@@ -21,7 +21,7 @@ pub(super) struct DvdCommand {
 /// What a command does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Operation {
-    NoOperation,
+    Nothing,
     /// To a line of the same block, counted from 1.
     Goto(u8),
     /// Ends the block.
@@ -92,7 +92,7 @@ impl DvdCommand {
     pub(super) fn decode(bytes: &[u8; 8]) -> Self {
         let operation = match bytes[0] >> 5 {
             0 => match bytes[1] & 0x0f {
-                0 => Operation::NoOperation,
+                0 => Operation::Nothing,
                 1 => Operation::Goto(bytes[7]),
                 2 => Operation::Break,
                 _ => Operation::Unknown,

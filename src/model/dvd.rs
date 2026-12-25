@@ -26,6 +26,7 @@ pub struct DvdEntryGuard {
 }
 
 impl DvdEntryGuard {
+    #[cfg(feature = "probe")]
     pub(crate) fn new(
         kind: DvdBranchKind,
         target: DvdBranchTarget,
@@ -119,6 +120,7 @@ pub struct DvdComparison {
 }
 
 impl DvdComparison {
+    #[cfg(feature = "probe")]
     pub(crate) fn new(left: DvdRegister, operator: DvdCompareOperator, right: DvdOperand) -> Self {
         Self {
             left,

@@ -1177,7 +1177,7 @@ fn dvd_commands_keep_cells(
     let mut guards = Vec::new();
     for (at, bytes) in commands.iter().enumerate() {
         let kept = match DvdCommand::decode(bytes).operation {
-            Operation::NoOperation | Operation::Break => true,
+            Operation::Nothing | Operation::Break => true,
             // Lines count from 1, so the next one is two past the index.
             Operation::Goto(line) => (at + 2..=commands.len()).contains(&usize::from(line)),
             Operation::Jump {

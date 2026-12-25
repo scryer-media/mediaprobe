@@ -617,9 +617,7 @@ impl Resolver<'_> {
             Operation::SetSystem { link, .. }
             | Operation::Set(link)
             | Operation::SetAndLink(link) => self.link(link, domain, chain).map(computed),
-            Operation::NoOperation | Operation::Goto(_) | Operation::Break | Operation::Unknown => {
-                None
-            }
+            Operation::Nothing | Operation::Goto(_) | Operation::Break | Operation::Unknown => None,
         };
         target.map(|target| MenuTarget {
             computed: target.computed || command.conditional,
