@@ -76,6 +76,16 @@ FUZZ_TARGETS=container_mkv fuzz/scripts/smoke.sh -1 1800
 cargo +nightly fuzz run container_mkv      # by hand
 ```
 
+A failing workflow run says only which targets failed. The inputs and the
+traces are kept for 90 days as an artifact, encrypted with
+[age](https://age-encryption.org) to the maintainers' key. A pull request from
+a fork has no key, so its failing inputs are not kept; run the target locally.
+To read a kept file:
+
+```sh
+age -d -i <key file> fuzz-failure-<name>.tar.age | tar -xf -
+```
+
 A crash found by any lane is fixed and recorded in
 `fuzz/src/regressions.rs` as a byte literal with the target it reproduces
 on. `fuzz/tests/regressions.rs` replays every one through the target's own
@@ -93,7 +103,8 @@ each group is one job per stage, two stages, and stage 2 starts from the
 corpus stage 1 grew. Every target runs under AddressSanitizer with debug
 assertions. A verdict job fails the run only after every target has
 finished, if any produced a crash, a sanitizer report, a timeout or an
-out-of-memory, and the reproducers are uploaded.
+out-of-memory. The reproducers are in the `failure` directory of the
+`release-fuzz-results-*` artifacts, encrypted.
 
 Limits per input: 1024 MiB resident, 256 MiB in one allocation, 10 s, 1 MiB
 long. Over the seeded corpus under that build the highest peak was 288 MiB

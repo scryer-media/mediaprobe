@@ -3,8 +3,9 @@ name: fuzz-extended
 # Every fuzz target for 30 minutes in its own job, weekly, seeded from the
 # small fixtures, with debug assertions so integer overflow is a finding.
 # Between assurance.yml's minute per target on each change and
-# release-fuzz.yml's 12-hour campaign before a release. Reproducers are
-# uploaded per target.
+# release-fuzz.yml's 12-hour campaign before a release. A failing
+# input and its trace are uploaded per target, encrypted
+# (.github/scripts/run-fuzz.sh).
 #
 # Switched off until the corpus is first published: the seeds come from it.
 # To switch on, uncomment the schedule trigger (docs/testing.md, "Switching
@@ -88,17 +89,24 @@ jobs:
         run: cargo xtask test-corpus hydrate --profile fuzz-seeds
       - name: Seed the corpora
         run: fuzz/scripts/seed-corpora.sh
+      - name: Install age
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends age
       - name: Fuzz
         env:
           FUZZ_TOOLCHAIN: ${{ env.NIGHTLY }}
           FUZZ_TARGETS: ${{ matrix.target }}
           SECONDS_PER_TARGET: ${{ needs.plan.outputs.seconds }}
+          FUZZ_AGE_RECIPIENT: ${{ secrets.FUZZ_AGE_RECIPIENT }}
+          FUZZ_RETAIN_DIR: ${{ runner.temp }}/fuzz-failure
         # -1 runs: unbounded, so the time limit ends the run.
         run: fuzz/scripts/smoke.sh -1 "$SECONDS_PER_TARGET"
-      - name: Upload reproducers
-        if: failure()
+      - name: Keep the encrypted failure
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: fuzz-extended-${{ matrix.target }}
-          path: fuzz/artifacts/${{ matrix.target }}
+          name: fuzz-failure-${{ matrix.target }}
+          path: ${{ runner.temp }}/fuzz-failure
           if-no-files-found: ignore
+          retention-days: 90

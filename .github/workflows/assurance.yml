@@ -184,7 +184,9 @@ jobs:
 
   # The SIMD-differential fuzz target, which runs every dispatched scanner
   # and the scalar fallback on the same input and fails on any difference,
-  # for ten minutes on each architecture's accelerated path.
+  # for ten minutes on each architecture's accelerated path. A failing input
+  # and its trace are kept as an artifact, encrypted
+  # (.github/scripts/run-fuzz.sh).
   simd-differential:
     name: simd-differential-${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
@@ -208,24 +210,34 @@ jobs:
       # musl its default target, which the sanitizers cannot link.
       - name: Install cargo-fuzz
         run: cargo "+$NIGHTLY" install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
+      - name: Install age
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends age
       - name: Fuzz the scanners against the scalar path
+        env:
+          FUZZ_AGE_RECIPIENT: ${{ secrets.FUZZ_AGE_RECIPIENT }}
+          FUZZ_RETAIN_DIR: ${{ runner.temp }}/fuzz-failure
         run: |
           set -eu
           mkdir -p fuzz/corpus/simd_differential fuzz/artifacts/simd_differential
-          cargo "+$NIGHTLY" fuzz run -O -a simd_differential fuzz/corpus/simd_differential -- \
+          .github/scripts/run-fuzz.sh simd_differential fuzz/artifacts/simd_differential \
+            cargo "+$NIGHTLY" fuzz run -O -a simd_differential fuzz/corpus/simd_differential -- \
             -max_total_time=600 -max_len=65536 -timeout=10 -rss_limit_mb=1024 \
             -print_final_stats=1 -artifact_prefix=fuzz/artifacts/simd_differential/
-      - name: Upload reproducers
-        if: failure()
+      - name: Keep the encrypted failure
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: simd-differential-${{ matrix.platform }}-artifacts
-          path: fuzz/artifacts/simd_differential
+          name: fuzz-failure-simd-differential-${{ matrix.platform }}
+          path: ${{ runner.temp }}/fuzz-failure
           if-no-files-found: ignore
+          retention-days: 90
 
   # A short seeded run of every fuzz target from the small fixtures. The
   # long searches are fuzz-extended.yml's, release-fuzz.yml's and
-  # ClusterFuzzLite's.
+  # ClusterFuzzLite's. Failing inputs and their traces are kept as for
+  # simd-differential.
   fuzz-short:
     needs: [corpus]
     if: needs.corpus.outputs.published == 'true'
@@ -247,17 +259,24 @@ jobs:
         run: cargo xtask test-corpus hydrate --profile fuzz-seeds
       - name: Seed the corpora
         run: fuzz/scripts/seed-corpora.sh
+      - name: Install age
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends age
       - name: Every target, briefly
         env:
           FUZZ_TOOLCHAIN: ${{ env.NIGHTLY }}
+          FUZZ_AGE_RECIPIENT: ${{ secrets.FUZZ_AGE_RECIPIENT }}
+          FUZZ_RETAIN_DIR: ${{ runner.temp }}/fuzz-failure
         run: fuzz/scripts/smoke.sh 20000 60
-      - name: Upload reproducers
-        if: failure()
+      - name: Keep the encrypted failure
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: fuzz-short-artifacts
-          path: fuzz/artifacts
+          name: fuzz-failure-fuzz-short
+          path: ${{ runner.temp }}/fuzz-failure
           if-no-files-found: ignore
+          retention-days: 90
 
   # The large fixtures: the four published budget fixtures and the files
   # past 1, 2 and 4 GiB that hydrate synthesises from small seeds. Each must

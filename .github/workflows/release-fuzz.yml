@@ -6,6 +6,10 @@ name: Release fuzz check
 # verdict job fails the run, after every target has finished, if any target
 # produced a crash, a sanitizer report, a timeout or an out-of-memory.
 #
+# The run is public, so the summaries carry only how many findings a target
+# had. The reproducers and the logs of a stage that found something are kept
+# as an artifact, encrypted (.github/scripts/keep-fuzz-failure.sh).
+#
 # Layout. The plan job splits the targets into groups of four, one per core
 # of a standard runner, and each group is one job per stage. With all 32
 # targets that is 8 parallel jobs per stage. A stage job builds its group,
@@ -160,7 +164,12 @@ jobs:
           if [ -d saved ]; then
             cp -R saved/. fuzz/corpus/
           fi
+      - name: Install age
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends age
       - name: Fuzz
+        id: fuzz
         env:
           SECONDS_PLANNED: ${{ needs.plan.outputs.seconds }}
           TARGETS: ${{ matrix.group.targets }}
@@ -174,8 +183,32 @@ jobs:
           [ "$seconds" -gt 60 ] || { echo "no time left to fuzz" >&2; exit 1; }
           # shellcheck disable=SC2086 # TARGETS is a space-separated list.
           fuzz/scripts/release-fuzz.sh "$seconds" fuzz/corpus out $TARGETS
-      - name: Keep the corpus
+      # Findings and the logs that describe them leave here only encrypted, and
+      # are not carried in the corpus; libFuzzer names both a corpus file and a
+      # failing input by its SHA-1. Logs of a stage that found nothing stay plain.
+      - name: Encrypt the findings
+        id: encrypt
         if: ${{ !cancelled() }}
+        env:
+          FUZZED: ${{ steps.fuzz.outcome }}
+          GROUP: ${{ matrix.group.id }}
+          FUZZ_AGE_RECIPIENT: ${{ secrets.FUZZ_AGE_RECIPIENT }}
+          FUZZ_RETAIN_DIR: out/failure
+        run: |
+          set -euo pipefail
+          mkdir -p out/artifacts out/logs
+          inputs="$(find out/artifacts -type f)"
+          if [ "$FUZZED" = success ] && [ -z "$inputs" ]; then
+            exit 0
+          fi
+          while IFS= read -r input; do
+            [ -n "$input" ] || continue
+            rm -f "fuzz/corpus/$(basename "$(dirname "$input")")/${input##*-}"
+          done <<<"$inputs"
+          .github/scripts/keep-fuzz-failure.sh "release-1-$GROUP" out/logs out/artifacts
+          rm -rf out/logs out/artifacts
+      - name: Keep the corpus
+        if: ${{ !cancelled() && steps.encrypt.outcome == 'success' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-fuzz-corpus-1-${{ matrix.group.id }}
@@ -183,14 +216,14 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - name: Keep the findings and summaries
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.encrypt.outcome == 'success' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-fuzz-results-1-${{ matrix.group.id }}
           path: |
             out/summary
-            out/artifacts
             out/logs
+            out/failure
           if-no-files-found: error
           retention-days: 90
 
@@ -232,7 +265,12 @@ jobs:
             cargo xtask test-corpus hydrate --profile fuzz-seeds
             fuzz/scripts/seed-corpora.sh tests/media fuzz/corpus
           fi
+      - name: Install age
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends age
       - name: Fuzz
+        id: fuzz
         env:
           SECONDS_PLANNED: ${{ needs.plan.outputs.seconds }}
           TARGETS: ${{ matrix.group.targets }}
@@ -244,8 +282,32 @@ jobs:
           [ "$seconds" -gt 60 ] || { echo "no time left to fuzz" >&2; exit 1; }
           # shellcheck disable=SC2086 # TARGETS is a space-separated list.
           fuzz/scripts/release-fuzz.sh "$seconds" fuzz/corpus out $TARGETS
-      - name: Keep the corpus
+      # Findings and the logs that describe them leave here only encrypted, and
+      # are not carried in the corpus; libFuzzer names both a corpus file and a
+      # failing input by its SHA-1. Logs of a stage that found nothing stay plain.
+      - name: Encrypt the findings
+        id: encrypt
         if: ${{ !cancelled() }}
+        env:
+          FUZZED: ${{ steps.fuzz.outcome }}
+          GROUP: ${{ matrix.group.id }}
+          FUZZ_AGE_RECIPIENT: ${{ secrets.FUZZ_AGE_RECIPIENT }}
+          FUZZ_RETAIN_DIR: out/failure
+        run: |
+          set -euo pipefail
+          mkdir -p out/artifacts out/logs
+          inputs="$(find out/artifacts -type f)"
+          if [ "$FUZZED" = success ] && [ -z "$inputs" ]; then
+            exit 0
+          fi
+          while IFS= read -r input; do
+            [ -n "$input" ] || continue
+            rm -f "fuzz/corpus/$(basename "$(dirname "$input")")/${input##*-}"
+          done <<<"$inputs"
+          .github/scripts/keep-fuzz-failure.sh "release-2-$GROUP" out/logs out/artifacts
+          rm -rf out/logs out/artifacts
+      - name: Keep the corpus
+        if: ${{ !cancelled() && steps.encrypt.outcome == 'success' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-fuzz-corpus-2-${{ matrix.group.id }}
@@ -253,14 +315,14 @@ jobs:
           if-no-files-found: error
           retention-days: 90
       - name: Keep the findings and summaries
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.encrypt.outcome == 'success' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-fuzz-results-2-${{ matrix.group.id }}
           path: |
             out/summary
-            out/artifacts
             out/logs
+            out/failure
           if-no-files-found: error
           retention-days: 90
 
@@ -293,7 +355,7 @@ jobs:
             echo "|---|---|---:|---:|---:|---:|---:|"
             for file in $summaries; do
               stage="$(printf '%s' "$file" | sed -nE 's#results/release-fuzz-results-([0-9])-.*#\1#p')"
-              jq -r --arg stage "$stage" '"| \($stage) | \(.target) | \(.executions) | \(.coverage) | \(.features) | \(.new_entries) | \(.findings) \(.finding_kinds | to_entries | map("\(.key) \(.value)") | join(", ")) |"' "$file"
+              jq -r --arg stage "$stage" '"| \($stage) | \(.target) | \(.executions) | \(.coverage) | \(.features) | \(.new_entries) | \(.findings) |"' "$file"
             done
           } >> "$GITHUB_STEP_SUMMARY"
           failed=0

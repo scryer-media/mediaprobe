@@ -10,7 +10,8 @@
 # script exits non-zero naming them. FUZZ_TARGETS (space-separated) limits
 # the run to those targets; fuzz-extended.yml runs one per job.
 # FUZZ_TOOLCHAIN picks the nightly (default: nightly). RUSTFLAGS is passed
-# through.
+# through. With FUZZ_RETAIN_DIR set, as in the workflows, a failing target's
+# output is not printed but kept there, encrypted (.github/scripts/run-fuzz.sh).
 set -euo pipefail
 
 runs="${1:-20000}"
@@ -23,7 +24,11 @@ failed=()
 for target in ${FUZZ_TARGETS:-$(cargo "+$toolchain" fuzz list)}; do
   mkdir -p "fuzz/corpus/$target" "fuzz/artifacts/$target"
   echo "::group::$target"
-  if ! cargo "+$toolchain" fuzz run --debug-assertions "$target" "fuzz/corpus/$target" -- \
+  wrapper=()
+  if [ -n "${FUZZ_RETAIN_DIR:-}" ]; then
+    wrapper=(.github/scripts/run-fuzz.sh "$target" "fuzz/artifacts/$target")
+  fi
+  if ! ${wrapper[@]+"${wrapper[@]}"} cargo "+$toolchain" fuzz run --debug-assertions "$target" "fuzz/corpus/$target" -- \
       -seed=1 -runs="$runs" -max_total_time="$seconds" -max_len=1048576 \
       -timeout=10 -rss_limit_mb=4096 -print_final_stats=1 \
       -artifact_prefix="fuzz/artifacts/$target/"; then
