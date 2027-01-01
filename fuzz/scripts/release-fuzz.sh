@@ -9,7 +9,7 @@
 # crash, an out-of-memory or a timeout and writes each reproducer to
 # OUT_DIR/artifacts/<target>/. Inputs and the grown corpus live in
 # CORPUS_DIR/<target>/. OUT_DIR/summary/<target>.json records executions,
-# coverage, new corpus entries and findings.
+# coverage, new corpus entries and the number of findings.
 #
 # The script exits 0 when every target fuzzed to its time limit, findings or
 # not: the workflow's verdict job fails the run once every target has
@@ -93,7 +93,7 @@ for i in "${!pids[@]}"; do
   code=0
   wait "${pids[$i]}" || code=$?
   if [ "$code" -ne 0 ] && ! ran_to_time_limit "$out/logs/${targets[$i]}.log" "$code"; then
-    echo "::warning::${targets[$i]} exited $code before its time limit" >&2
+    echo "::warning::${targets[$i]} stopped before its time limit" >&2
     status=1
   fi
 done
@@ -108,9 +108,8 @@ for target in "$@"; do
   executions="$(printf '%s' "$last" | sed -nE 's/^#([0-9]+).*/\1/p')"
   coverage="$(printf '%s' "$last" | sed -nE 's/.* cov: ([0-9]+).*/\1/p')"
   features="$(printf '%s' "$last" | sed -nE 's/.* ft: ([0-9]+).*/\1/p')"
-  kinds="$(find "$out/artifacts/$target" -type f -exec basename {} \; | sed -E 's/-.*//' | sort | uniq -c | awk '{printf "%s\"%s\": %s", (NR > 1 ? ", " : ""), $2, $1}')"
   cat > "$out/summary/$target.json" <<EOF
-{"target": "$target", "seconds": $seconds, "executions": ${executions:-0}, "coverage": ${coverage:-0}, "features": ${features:-0}, "corpus_before": $before, "corpus_after": $after, "new_entries": $((after - before)), "findings": $findings, "finding_kinds": {${kinds}}, "ran": $([ -n "$last" ] && echo true || echo false)}
+{"target": "$target", "seconds": $seconds, "executions": ${executions:-0}, "coverage": ${coverage:-0}, "features": ${features:-0}, "corpus_before": $before, "corpus_after": $after, "new_entries": $((after - before)), "findings": $findings, "ran": $([ -n "$last" ] && echo true || echo false)}
 EOF
   cat "$out/summary/$target.json"
 done

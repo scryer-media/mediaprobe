@@ -10,6 +10,9 @@ name: cflite-batch
 # Timeouts are reported (REPORT_TIMEOUTS), since a parser that hangs on an
 # input is a finding.
 #
+# A failing run says only which targets failed: the inputs and the traces are
+# kept as an artifact, encrypted (.github/scripts/run-fuzz.sh).
+#
 # Switched off until the fixture corpus is first published: the fuzzers are
 # seeded from it. To switch on, uncomment the schedule trigger
 # (docs/testing.md, "Switching on").
@@ -58,22 +61,36 @@ jobs:
         uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
         with:
           language: rust
+      - name: Install age
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends age
       - name: Run fuzzers
-        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          fuzz-seconds: ${{ inputs.fuzz-seconds || 7200 }}
-          mode: batch
-          sanitizer: address
         env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FUZZ_SECONDS: ${{ inputs.fuzz-seconds || 7200 }}
+          MODE: batch
+          SANITIZER: address
           REPORT_TIMEOUTS: 'true'
-      - name: Keep the reproducers
-        if: failure()
+          FUZZ_AGE_RECIPIENT: ${{ secrets.FUZZ_AGE_RECIPIENT }}
+          FUZZ_RETAIN_DIR: ${{ runner.temp }}/fuzz-failure
+        run: .github/scripts/run-fuzz.sh cflite-batch out/artifacts .github/scripts/cflite-run.sh
+      # The next run downloads what this step uploads. The image is the one the
+      # fuzzers ran in.
+      - name: Keep the corpora
+        if: ${{ !cancelled() }}
+        uses: docker://gcr.io/oss-fuzz-base/clusterfuzzlite-run-fuzzers:v1
+        with:
+          entrypoint: /bin/bash
+          args: .github/scripts/cflite-upload-corpora.sh cifuzz-corpus
+      - name: Keep the encrypted failure
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: cflite-batch-findings
-          path: out/artifacts
+          name: fuzz-failure-cflite-batch
+          path: ${{ runner.temp }}/fuzz-failure
           if-no-files-found: ignore
+          retention-days: 90
 
   coverage:
     name: coverage
@@ -112,9 +129,31 @@ jobs:
         uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
         with:
           language: rust
+      - name: Install age
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends age
       - name: Prune
-        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FUZZ_SECONDS: 3600
+          MODE: prune
+          SANITIZER: address
+          FUZZ_AGE_RECIPIENT: ${{ secrets.FUZZ_AGE_RECIPIENT }}
+          FUZZ_RETAIN_DIR: ${{ runner.temp }}/fuzz-failure
+        run: .github/scripts/run-fuzz.sh cflite-prune out/artifacts .github/scripts/cflite-run.sh
+      # Only after a complete prune: a corpus from an interrupted one would
+      # replace the whole one.
+      - name: Keep the pruned corpora
+        uses: docker://gcr.io/oss-fuzz-base/clusterfuzzlite-run-fuzzers:v1
         with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          fuzz-seconds: 3600
-          mode: prune
+          entrypoint: /bin/bash
+          args: .github/scripts/cflite-upload-corpora.sh cifuzz-pruned-corpus
+      - name: Keep the encrypted failure
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fuzz-failure-cflite-prune
+          path: ${{ runner.temp }}/fuzz-failure
+          if-no-files-found: ignore
+          retention-days: 90
